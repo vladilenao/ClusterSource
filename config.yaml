@@ -29,6 +29,13 @@ signals:
     db: 0
     stream: "cluster.events"
     retention_days: 90
+  # SPEC-0008 G-7: signals per detector per trading day of the norms window
+  # (null = no budget); thresholds rise from the base percentiles to fit.
+  daily_budget:
+    large_aggressor: 3
+    volume_spike: 3
+    stacked_imbalance: 3
+    absorption: 1
 
 # macOS: prevent idle sleep while the collector runs (SPEC-0010)
 keep_awake: true

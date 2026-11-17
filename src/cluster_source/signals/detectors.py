@@ -124,8 +124,10 @@ class LargeAggressorDetector:
         moment, side = self._key
         self._key = None
         regime = self._regimes.regime(moment, self._market)
-        threshold = self._norms.aggressor_threshold.get(regime or "")
+        base = self._norms.aggressor_threshold.get(regime or "")
         size = _size(self._notional, self._volume, self._instrument)
+        factor = self._norms.factor(LARGE_AGGRESSOR)  # SPEC-0008 G-7: бюджет частоты
+        threshold = None if base is None else base * factor
         if threshold is None or size < threshold:
             return []
         start = minute_floor(moment)
@@ -153,6 +155,7 @@ class LargeAggressorDetector:
                     else "contracts",
                     "threshold": round(threshold, 2),
                     "percentile": self._config.large_aggressor_percentile,
+                    "budget_factor": round(factor, 4),
                     "regime": regime,
                 },
             )
@@ -266,21 +269,26 @@ def evaluate_spike(
 ) -> tuple[str, dict[str, Any]] | None:
     """Правило ``volume_spike``: ``(направление, payload)`` или ``None``."""
     regime = (regimes or Regimes(config)).regime(minute, market)
-    pct = norms.minute_volume_pct.get(regime or "")
+    base_pct = norms.minute_volume_pct.get(regime or "")
     median = norms.minute_median.get(minute_slot(minute))
-    if pct is None or median is None or volume < pct:
+    factor = norms.factor(VOLUME_SPIKE)  # SPEC-0008 G-7: и перцентиль, и k — × множитель
+    if base_pct is None or median is None:
+        return None
+    pct, threshold_ratio = base_pct * factor, config.volume_spike_ratio * factor
+    if volume < pct:
         return None
     ratio = volume / max(median, 1.0)
-    if ratio < config.volume_spike_ratio:
+    if ratio < threshold_ratio:
         return None
     return spike_direction(volume, delta), {
         "minute": iso(minute),
         "volume": volume,
         "baseline_median": median,
         "ratio": round(ratio, 3),
-        "threshold_ratio": config.volume_spike_ratio,
+        "threshold_ratio": round(threshold_ratio, 4),
         "volume_pct": pct,
         "volume_percentile": config.volume_spike_percentile,
+        "budget_factor": round(factor, 4),
         "delta": delta,
         "regime": regime,
     }

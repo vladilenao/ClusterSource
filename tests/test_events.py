@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,8 +15,12 @@ from test_signals import NORMS, SBER, T0, candidate, cfg, make_engine, tick  # n
 
 from cluster_source.config import AppConfig
 from cluster_source.signals import events as ev
-from cluster_source.signals.detectors import Candidate, VolumeSpikeDetector
-from cluster_source.signals.levels import Bar, absorptions, stacked_imbalances
+from cluster_source.signals.detectors import (
+    Candidate,
+    LargeAggressorDetector,
+    VolumeSpikeDetector,
+)
+from cluster_source.signals.levels import Bar, absorptions, evaluate_bar, stacked_imbalances
 from cluster_source.signals.publisher import EventPublisher
 
 UTC = UTC
@@ -173,3 +178,56 @@ async def test_quality_events_published_by_cursor(cfg: AppConfig) -> None:  # no
     ]
     assert redis.stream[0]["timestamp"] == ev.iso(t1)
     assert {m["category"] for m in redis.stream} == {"data_quality"}
+
+
+async def test_detectors_use_budget_thresholds(cfg: AppConfig) -> None:  # noqa: F811
+    """SPEC-0008 A-14 (G-7): детекторы берут эффективные пороги; payload — по схеме."""
+    engine, _repos, _signal_repo = make_engine(cfg, [T0])
+    norms = replace(
+        NORMS,
+        level_volume_pct={"main": 10.0},
+        absorption_threshold={"main": 500.0},
+        budget_factor={"large_aggressor": 2.0, "volume_spike": 1.5, "absorption": 1.2},
+        stacked_levels=2,
+    )
+    events = []
+
+    det = LargeAggressorDetector(SBER, norms, cfg.signals)
+    t = T0 + timedelta(seconds=5)
+    det.on_tick(tick(t, 500), t)  # 1,5 млн ₽: выше базового порога 1 млн, ниже 2 млн
+    assert det.flush(t + timedelta(seconds=3)) == []
+    det.on_tick(tick(t + timedelta(seconds=10), 1000), t)  # 3 млн ₽
+    (large,) = det.flush(t + timedelta(seconds=15))
+    assert (large.payload["threshold"], large.payload["budget_factor"]) == (2_000_000.0, 2.0)
+    events.append(engine.build_signal("SBER", large))
+
+    spike_det = VolumeSpikeDetector(SBER, norms, cfg.signals)
+    spike_det.on_tick(tick(T0, 600, "BUY"), T0)  # 6 × медиана: ≥ 5, но < 5 × 1,5
+    assert spike_det.flush(T0 + timedelta(minutes=2)) == []
+    spike_det.on_tick(tick(T0 + timedelta(minutes=1), 800, "BUY"), T0)
+    (spike,) = spike_det.flush(T0 + timedelta(minutes=3))
+    p = spike.payload
+    assert (p["threshold_ratio"], p["volume_pct"], p["budget_factor"]) == (7.5, 300.0, 1.5)
+    events.append(engine.build_signal("SBER", spike))
+
+    bar = Bar(T0, 0.01)
+    for price, volume, side in [(300.05, 10, "BUY"), (300.00, 700, "SELL"), (300.03, 20, "BUY"),
+                                (300.01, 60, "BUY"), (300.02, 40, "BUY")]:  # fmt: skip
+        bar.add(price, volume, side)
+    found = evaluate_bar(bar, norms, cfg.signals, "shares")
+    by_type = {t: payload for t, _d, payload in found}
+    assert set(by_type) == {"absorption", "stacked_imbalance"}
+    assert (by_type["absorption"]["threshold"], by_type["absorption"]["budget_factor"]) == (
+        600.0, 1.2,
+    )  # fmt: skip
+    assert by_type["stacked_imbalance"]["levels_min"] == 2
+    stricter = replace(norms, budget_factor={"absorption": 1.5}, stacked_levels=3)
+    assert evaluate_bar(bar, stricter, cfg.signals, "shares") == []  # 700 < 750; серия из 2
+    for event_type, direction, payload in found:
+        events.append(engine.build_signal("SBER", Candidate(
+            event_type, "level", direction, "5m", T0, T0 + timedelta(minutes=5), True,
+            T0 + timedelta(minutes=5), "", payload)))  # fmt: skip
+
+    schema = _validator("SignalEvent")
+    for event in events:
+        schema.validate(_published(event))

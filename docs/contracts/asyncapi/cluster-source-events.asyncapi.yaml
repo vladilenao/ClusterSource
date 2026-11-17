@@ -242,8 +242,8 @@ components:
 
     Regime:
       type: string
-      enum: [morning, main, evening, weekend]
-      description: Режим торгов, по которому взяты нормы.
+      enum: [auction, morning, main, evening, weekend]
+      description: Режим торгов, по которому взяты нормы (по расписанию дня, SPEC-0012; auction — аукционы открытия и закрытия).
 
     LargeAggressorPayload:
       type: object
@@ -273,8 +273,12 @@ components:
           enum: [rub, contracts]
         threshold:
           type: number
-          description: Порог по нормам в size_unit.
+          description: Порог по нормам в size_unit — перцентиль percentile × budget_factor.
         percentile: {type: number}
+        budget_factor:
+          type: number
+          minimum: 1
+          description: Множитель базового порога по бюджету частоты (SPEC-0008 G-7); пороги в payload уже умножены на него.
         regime: {$ref: "#/components/schemas/Regime"}
 
     VolumeSpikePayload:
@@ -292,16 +296,22 @@ components:
           type: number
           description: Медиана объёма этой же минуты дня по окну норм.
         ratio: {type: number}
-        threshold_ratio: {type: number}
+        threshold_ratio:
+          type: number
+          description: Порог отношения к медиане — signals.volume_spike_ratio × budget_factor.
         volume_pct:
           type: number
-          description: Порог объёма — перцентиль volume_percentile минутных объёмов режима по окну норм.
+          description: Порог объёма — перцентиль volume_percentile минутных объёмов режима по окну норм × budget_factor.
         volume_percentile:
           type: number
           description: Какой перцентиль (signals.volume_spike_percentile, по умолчанию 99).
         delta:
           type: number
           description: Покупки − продажи за минуту (аукционы не входят).
+        budget_factor:
+          type: number
+          minimum: 1
+          description: Множитель базового порога по бюджету частоты (SPEC-0008 G-7); пороги в payload уже умножены на него.
         regime: {$ref: "#/components/schemas/Regime"}
 
     BarSummary:
@@ -327,7 +337,7 @@ components:
         levels:
           type: array
           minItems: 1
-          description: Серия соседних уровней с дисбалансом; не короче signals.stacked_levels (по умолчанию 3).
+          description: Серия соседних уровней с дисбалансом; не короче levels_min.
           items:
             type: object
             required: [price, buy_volume, sell_volume, ratio]
@@ -344,6 +354,10 @@ components:
         level_min:
           type: number
           description: Минимальный доминирующий объём уровня — перцентиль объёмов уровня по нормам.
+        levels_min:
+          type: integer
+          minimum: 1
+          description: Минимальная длина серии — signals.stacked_levels или больше по бюджету частоты (SPEC-0008 G-7).
         bar: {$ref: "#/components/schemas/BarSummary"}
         regime: {$ref: "#/components/schemas/Regime"}
 
@@ -360,13 +374,17 @@ components:
         level_volume: {type: number}
         threshold:
           type: number
-          description: Перцентиль 99 объёма уровня по окну норм.
+          description: Перцентиль absorption_percentile агрессивного объёма стороны на уровне по окну норм × budget_factor.
         close_distance_ticks:
           type: integer
           description: Расстояние закрытия бара от экстремума, шагов цены.
         min_close_ticks:
           type: integer
           description: Порог расстояния закрытия (signals.absorption_close_ticks).
+        budget_factor:
+          type: number
+          minimum: 1
+          description: Множитель базового порога по бюджету частоты (SPEC-0008 G-7); пороги в payload уже умножены на него.
         bar: {$ref: "#/components/schemas/BarSummary"}
         regime: {$ref: "#/components/schemas/Regime"}
 

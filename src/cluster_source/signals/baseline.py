@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -21,6 +23,8 @@ from cluster_source.database import MarketDataRepository
 from cluster_source.iss import MSK
 from cluster_source.reader import get_baseline_days
 from cluster_source.schedule import WEEKEND, Regimes, regime_of, regimes_of
+from cluster_source.signals.bars import ABSORPTION, STACKED_IMBALANCE, Bar, absorptions
+from cluster_source.signals.bars import stacked_imbalances as find_stacked
 
 __all__ = ["WEEKEND", "Regimes", "regime_of", "regimes_of"]
 
@@ -32,6 +36,9 @@ MIN_PARENT_ORDERS = 200
 MIN_MINUTES = 30
 #: Меньше стольких уровней баров в режиме — пороги кластерных сигналов не считаются.
 MIN_LEVELS = 200
+#: Имена детекторов с порогом-множителем (SPEC-0008 G-7); у дисбаланса — длина серии.
+LARGE_AGGRESSOR = "large_aggressor"
+VOLUME_SPIKE = "volume_spike"
 
 
 def market_of(instrument: Instrument) -> str:
@@ -89,6 +96,13 @@ class Norms:
     level_volume_pct: dict[str, float] = field(default_factory=dict)
     #: Этап 2: перцентиль ``absorption_percentile`` агрессивного объёма стороны на уровне.
     absorption_threshold: dict[str, float] = field(default_factory=dict)
+    #: SPEC-0008 G-7: множитель базового порога детектора (нет ключа — 1).
+    budget_factor: dict[str, float] = field(default_factory=dict)
+    #: SPEC-0008 G-7: наименьшая длина серии дисбаланса (``None`` — ``stacked_levels``).
+    stacked_levels: int | None = None
+
+    def factor(self, detector: str) -> float:
+        return self.budget_factor.get(detector, 1.0)
 
     @property
     def days(self) -> int:
@@ -102,6 +116,41 @@ class Norms:
     @property
     def baseline_days(self) -> dict[str, int]:
         return {"final": self.days_final, "archive": self.days_archive}
+
+
+def budget_factor(
+    strengths: Sequence[float] | np.ndarray, days: int, budget: float | None
+) -> float:
+    """Множитель порога по бюджету частоты (SPEC-0008 G-7).
+
+    ``strengths`` — силы находок окна при базовом пороге (≥ 1). Наименьший
+    множитель ≥ 1, при котором находок с силой ≥ множителя не больше
+    ``budget × days``; равные силы не делятся (иначе бюджет был бы превышен).
+    """
+    if budget is None or days <= 0:
+        return 1.0
+    allowed = math.floor(budget * days + 1e-9)
+    values = np.sort(np.asarray(strengths, dtype=float))[::-1]
+    values = values[values >= 1.0]
+    if len(values) <= allowed:
+        return 1.0
+    edge = values[allowed]  # первая лишняя находка
+    above = values[values > edge]
+    if above.size == 0:
+        return float(np.nextafter(edge, np.inf))
+    return float((above.min() + edge) / 2)  # между последней разрешённой и лишней
+
+
+def budget_levels(lengths: Sequence[int], days: int, budget: float | None, base: int) -> int:
+    """Наименьшая длина серии дисбаланса ≥ ``base`` в пределах бюджета (SPEC-0008 G-7)."""
+    if budget is None or days <= 0:
+        return base
+    allowed = math.floor(budget * days + 1e-9)
+    counts = np.asarray(lengths, dtype=int)
+    level = base
+    while int((counts >= level).sum()) > allowed:
+        level += 1
+    return level
 
 
 def _calendar_days(trade_date: date) -> list[date]:
@@ -136,6 +185,9 @@ def compute_norms(
     level_totals: dict[str, list[np.ndarray]] = defaultdict(list)
     level_sides: dict[str, list[np.ndarray]] = defaultdict(list)
     day_kinds: dict[str, int] = defaultdict(int)
+    #: SPEC-0008 G-7: минуты (режим, слот, объём) и бары окна для прогона детекторов.
+    minute_rows: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    bars: list[tuple[str, Bar]] = []
     for trade_date, _status in window:
         for day in _calendar_days(trade_date):
             df = repo.read_day(day.isoformat())
@@ -160,6 +212,8 @@ def compute_norms(
             ).to_numpy(dtype=str)
             for slot, volume in zip(slots, volumes, strict=True):
                 per_slot[str(slot)].append(float(volume))
+            minute_rows.append((np.asarray(minute_labels, dtype=str), slots, volumes))
+            bars += _bars(df, instrument, config, market, regime_map)
             totals, sides = _level_volumes(df, instrument, config, market, regime_map)
             for regime, values in totals.items():
                 level_totals[regime].append(values)
@@ -183,7 +237,144 @@ def compute_norms(
     level_pct = _percentiles(level_totals, config.stacked_level_percentile, MIN_LEVELS)
     absorption = _percentiles(level_sides, config.absorption_percentile, MIN_LEVELS)
     final = sum(1 for _, status in window if status == "FINAL")
-    return Norms(final, len(window) - final, thresholds, medians, pct, level_pct, absorption)
+    norms = Norms(final, len(window) - final, thresholds, medians, pct, level_pct, absorption)
+    return _apply_budget(norms, instrument, config, len(window), sizes, minute_rows, bars)
+
+
+def _apply_budget(
+    norms: Norms,
+    instrument: Instrument,
+    config: SignalsConfig,
+    days: int,
+    sizes: dict[str, list[np.ndarray]],
+    minute_rows: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    bars: list[tuple[str, Bar]],
+) -> Norms:
+    """Прогон детекторов по окну с базовыми порогами и множители бюджета (SPEC-0008 G-7)."""
+    budget = config.daily_budget
+    strengths: dict[str, list[float]] = defaultdict(list)
+    for regime, parts in sizes.items():  # large_aggressor: размер / порог режима
+        threshold = norms.aggressor_threshold.get(regime)
+        if threshold is None or threshold <= 0:
+            continue
+        values = np.concatenate(parts)
+        strengths[LARGE_AGGRESSOR] += (values[values >= threshold] / threshold).tolist()
+    ratio = config.volume_spike_ratio
+    for labels, slots, volumes in minute_rows:  # volume_spike: оба условия с запасом
+        for regime, slot, volume in zip(labels, slots, volumes, strict=True):
+            pct = norms.minute_volume_pct.get(str(regime))
+            median = norms.minute_median.get(str(slot))
+            if pct is None or median is None or pct <= 0 or ratio <= 0:
+                continue
+            strength = min(volume / max(median, 1.0) / ratio, volume / pct)
+            if strength >= 1.0:
+                strengths[VOLUME_SPIKE].append(float(strength))
+    lengths: list[int] = []
+    for regime, bar in bars:  # кластерные — на закрытых барах окна
+        level_min = norms.level_volume_pct.get(regime)
+        if level_min is not None:
+            for _t, _d, payload in find_stacked(
+                bar, config.stacked_ratio, config.stacked_levels, level_min
+            ):
+                lengths.append(len(payload["levels"]))
+        threshold = norms.absorption_threshold.get(regime)
+        if threshold is not None and threshold > 0:
+            for _t, _d, payload in absorptions(bar, threshold, config.absorption_close_ticks):
+                strengths[ABSORPTION].append(float(payload["level_volume"]) / threshold)
+    factors = {
+        name: budget_factor(strengths[name], days, budget.get(name))
+        for name in (LARGE_AGGRESSOR, VOLUME_SPIKE, ABSORPTION)
+    }
+    levels = budget_levels(lengths, days, budget.get(STACKED_IMBALANCE), config.stacked_levels)
+
+    def rate(found: int) -> str:
+        return f"{found / days:.1f}" if days else "0"
+
+    def after(name: str) -> int:
+        return sum(1 for v in strengths[name] if v >= factors[name])
+
+    logger.info(
+        "SIGNAL_BUDGET %s: large_aggressor ×%.2f (%s→%s/день), volume_spike ×%.2f (%s→%s),"
+        " stacked_imbalance ≥%d (%s→%s), absorption ×%.2f (%s→%s)",
+        instrument.storage_name,
+        factors[LARGE_AGGRESSOR], rate(len(strengths[LARGE_AGGRESSOR])),
+        rate(after(LARGE_AGGRESSOR)),
+        factors[VOLUME_SPIKE], rate(len(strengths[VOLUME_SPIKE])), rate(after(VOLUME_SPIKE)),
+        levels, rate(len(lengths)), rate(sum(1 for n in lengths if n >= levels)),
+        factors[ABSORPTION], rate(len(strengths[ABSORPTION])), rate(after(ABSORPTION)),
+    )  # fmt: skip
+    return Norms(
+        norms.days_final,
+        norms.days_archive,
+        norms.aggressor_threshold,
+        norms.minute_median,
+        norms.minute_volume_pct,
+        norms.level_volume_pct,
+        norms.absorption_threshold,
+        budget_factor={k: v for k, v in factors.items() if v != 1.0},
+        stacked_levels=levels if levels != config.stacked_levels else None,
+    )
+
+
+def _bars(
+    df: pd.DataFrame,
+    instrument: Instrument,
+    config: SignalsConfig,
+    market: str,
+    regime_map: Regimes,
+) -> list[tuple[str, Bar]]:
+    """Закрытые бары ``level_bar_minutes`` дня (как у :class:`LevelDetector`) с режимом.
+
+    Собираются векторно: уровни — суммы покупок / продаж / прочего на шаге цены,
+    OHLC — по сделкам бара во времени.
+    """
+    if df.empty:
+        return []
+    ordered = df.sort_values("timestamp", kind="stable")
+    start = ordered["timestamp"].dt.floor(f"{config.level_bar_minutes}min")
+    volume = ordered["volume"].astype(float)
+    buy = volume.where(ordered["direction"] == Direction.BUY.value, 0.0)
+    sell = volume.where(ordered["direction"] == Direction.SELL.value, 0.0)
+    frame = pd.DataFrame(
+        {
+            "bar": start,
+            "level": (ordered["price"] / instrument.tick_size).round().astype("int64"),
+            "buy": buy,
+            "sell": sell,
+            "other": volume - buy - sell,
+        }
+    )
+    cells = frame.groupby(["bar", "level"], sort=True)[["buy", "sell", "other"]].sum()
+    cells = cells.reset_index()
+    prices = ordered.groupby(start)["price"].agg(["first", "max", "min", "last"])
+    totals = pd.DataFrame({"volume": volume, "delta": buy - sell}).groupby(start).sum()
+    labels = regime_map.labels(pd.Series(prices.index), market)
+    # Ячейки отсортированы по бару: границы баров — где меняется код бара.
+    codes = pd.factorize(cells["bar"], sort=True)[0]
+    bounds = [0, *(np.flatnonzero(np.diff(codes)) + 1).tolist(), len(cells)]
+    levels = cells["level"].to_numpy(dtype=np.int64)
+    sides = cells[["buy", "sell", "other"]].to_numpy(dtype=float)
+    ohlc = prices[["first", "max", "min", "last"]].to_numpy(dtype=float)
+    sums = totals[["volume", "delta"]].to_numpy(dtype=float)
+    starts = [pd.Timestamp(t).to_pydatetime() for t in prices.index]
+    out: list[tuple[str, Bar]] = []
+    for i, regime in enumerate(labels):
+        if not regime:
+            continue
+        lo, hi = bounds[i], bounds[i + 1]
+        bar = Bar(
+            start=starts[i],
+            tick_size=instrument.tick_size,
+            levels={int(levels[j]): sides[j].tolist() for j in range(lo, hi)},
+            open=ohlc[i, 0],
+            high=ohlc[i, 1],
+            low=ohlc[i, 2],
+            close=ohlc[i, 3],
+            volume=sums[i, 0],
+            delta=sums[i, 1],
+        )
+        out.append((str(regime), bar))
+    return out
 
 
 def _percentiles(

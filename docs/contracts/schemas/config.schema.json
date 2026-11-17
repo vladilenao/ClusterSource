@@ -100,6 +100,17 @@
         "stacked_level_percentile": {"type": "number", "exclusiveMinimum": 0, "maximum": 100, "default": 50},
         "absorption_percentile": {"type": "number", "exclusiveMinimum": 0, "maximum": 100, "default": 99},
         "absorption_close_ticks": {"type": "integer", "minimum": 0, "default": 2},
+        "daily_budget": {
+          "type": "object",
+          "description": "SPEC-0008 G-7: сигналов детектора в среднем на торговый день окна норм (null — без бюджета); порог поднимается от базового, пока находок не больше бюджета.",
+          "additionalProperties": false,
+          "properties": {
+            "large_aggressor": {"type": ["number", "null"], "minimum": 0, "default": 3},
+            "volume_spike": {"type": ["number", "null"], "minimum": 0, "default": 3},
+            "stacked_imbalance": {"type": ["number", "null"], "minimum": 0, "default": 3},
+            "absorption": {"type": ["number", "null"], "minimum": 0, "default": 1}
+          }
+        },
         "regimes": {
           "type": "object",
           "description": "Режимы торгов по рынкам (shares, forts): {режим: [начало, конец]} МСК HH:MM.",

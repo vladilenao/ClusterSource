@@ -17,7 +17,14 @@ from cluster_source.config import AppConfig, Instrument, InstrumentType, Signals
 from cluster_source.database import MarketDataRepository, SignalRepository
 from cluster_source.quality import REASON_STREAM_SILENCE, REASON_UNKNOWN_DIRECTION
 from cluster_source.signals import engine as engine_mod
-from cluster_source.signals.baseline import Norms, compute_norms
+from cluster_source.signals.baseline import (
+    Norms,
+    Regimes,
+    _bars,
+    budget_factor,
+    budget_levels,
+    compute_norms,
+)
 from cluster_source.signals.detectors import (
     LARGE_AGGRESSOR,
     VOLUME_SPIKE,
@@ -453,3 +460,74 @@ async def test_daily_signal_stats(cfg: AppConfig, caplog: pytest.LogCaptureFixtu
         " отозвано 1 {'verification_unavailable': 1}, без итога 0, отсеяно 1 {'signals_paused': 1}"
     ) in caplog.text
     assert "SIGNAL_STATS 2026-10-14: сигналов нет" in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# Бюджет частоты (G-7)
+# --------------------------------------------------------------------------- #
+def test_budget_factor() -> None:
+    """SPEC-0008 A-13 (G-7): множитель — находок не больше бюджета на день, не ниже 1."""
+    strengths = [1.0, 1.2, 1.5, 2.0, 3.0, 5.0]
+    assert budget_factor(strengths, days=2, budget=3) == 1.0  # 6 ≤ 3 × 2 — как есть
+    assert budget_factor(strengths, days=2, budget=None) == 1.0  # без бюджета
+    f = budget_factor(strengths, days=2, budget=1)  # разрешено 2: 5.0 и 3.0
+    assert 2.0 < f <= 3.0 and sum(s >= f for s in strengths) == 2
+    tied = [2.0, 2.0, 2.0, 1.5]  # равные силы не делятся: 3 > 2 — отсекаются все три
+    f = budget_factor(tied, days=1, budget=2)
+    assert f > 2.0 and sum(s >= f for s in tied) == 0
+    assert budget_factor([4.0], days=5, budget=0) > 4.0  # нулевой бюджет — детектор молчит
+
+
+def test_budget_levels() -> None:
+    """SPEC-0008 A-13 (G-7): длина серии дисбаланса — целое, не короче stacked_levels."""
+    lengths = [5, 5, 6, 6, 7, 9, 12]
+    assert budget_levels(lengths, days=1, budget=10, base=5) == 5
+    assert budget_levels(lengths, days=1, budget=3, base=5) == 7  # ≥7: 7, 9, 12
+    assert budget_levels(lengths, days=1, budget=2, base=5) == 8  # ≥8: 9, 12
+    assert budget_levels(lengths, days=1, budget=None, base=5) == 5
+
+
+def test_bars_match_streaming_bar(cfg: AppConfig) -> None:
+    """SPEC-0008 A-14 (G-7): бары окна норм собираются так же, как в LevelDetector."""
+    rows = [(T0 + timedelta(seconds=7 * i), 300.0 + 0.01 * ((i * 7) % 11),
+             1 + i % 5, ("BUY", "SELL", "UNKNOWN")[i % 3]) for i in range(120)]  # fmt: skip
+    df = pd.DataFrame(rows, columns=["timestamp", "price", "volume", "direction"])
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    built = _bars(df, SBER, cfg.signals, "shares", Regimes(cfg.signals))
+    assert len(built) == 3  # 14 минут сделок — три 5-минутных бара
+    for regime, bar in built:
+        part = df[(df["timestamp"] >= bar.start)
+                  & (df["timestamp"] < bar.start + timedelta(minutes=5))]  # fmt: skip
+        ref = Bar.from_frame(bar.start, part, SBER.tick_size)
+        assert regime == "main"
+        assert bar.levels == pytest.approx(ref.levels)
+        assert (bar.open, bar.high, bar.low, bar.close) == (ref.open, ref.high, ref.low, ref.close)
+        assert (bar.volume, bar.delta) == pytest.approx((ref.volume, ref.delta))
+
+
+async def test_norms_apply_daily_budget(cfg: AppConfig, caplog: pytest.LogCaptureFixture) -> None:
+    """SPEC-0008 A-14 (G-7): нормы прогоняют детектор по окну и поднимают порог до бюджета."""
+    repo = MarketDataRepository(cfg.storage_root, SBER)
+    days = [date(2026, 10, d) for d in (5, 6, 7, 8, 9)]
+    for day in days:
+        base = datetime(day.year, day.month, day.day, 8, tzinfo=UTC)  # 11:00 МСК
+        repo.insert_ticks(
+            [{"ticker": "SBER", "timestamp": base + timedelta(seconds=i), "price": 300.0,
+              "volume": 1 + i % 50, "direction": "BUY" if i % 2 else "SELL", "trade_id": f"s{i}"}
+             for i in range(60)]
+        )  # fmt: skip
+        repo.set_day_verdict(day.isoformat(), "FINAL", (1, 1.0), (1, 1.0), "iss_totals", "")
+    loose = replace(cfg.signals, large_aggressor_percentile=50.0)  # ~30 находок в день
+    plain = compute_norms(repo, SBER, replace(loose, daily_budget={}))
+    assert plain is not None and plain.factor(LARGE_AGGRESSOR) == 1.0
+    with caplog.at_level(logging.INFO):
+        norms = compute_norms(repo, SBER, loose)
+    assert norms is not None
+    base_threshold = norms.aggressor_threshold["main"]
+    assert base_threshold == plain.aggressor_threshold["main"]  # базовый порог не меняется
+    factor = norms.factor(LARGE_AGGRESSOR)
+    assert factor > 1.0
+    sizes = [300.0 * (1 + i % 50) * SBER.lot_size for i in range(60)] * len(days)
+    assert sum(s >= base_threshold for s in sizes) > 3 * len(days)
+    assert sum(s >= base_threshold * factor for s in sizes) <= 3 * len(days)  # бюджет 3/день
+    assert "SIGNAL_BUDGET SBER: large_aggressor ×" in caplog.text

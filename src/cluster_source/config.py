@@ -222,6 +222,15 @@ DEFAULT_REGIMES: dict[str, dict[str, tuple[str, str]]] = {
 }
 
 
+#: SPEC-0008 G-7: бюджет частоты по умолчанию — до 10 сигналов на инструмент в день.
+DEFAULT_DAILY_BUDGET: dict[str, float | None] = {
+    "large_aggressor": 3.0,
+    "volume_spike": 3.0,
+    "stacked_imbalance": 3.0,
+    "absorption": 1.0,
+}
+
+
 @dataclass(frozen=True)
 class SignalsConfig:
     """Сигналы по объёмам и их доставка роботу (SPEC-0008)."""
@@ -242,6 +251,11 @@ class SignalsConfig:
     stacked_level_percentile: float = 50.0
     absorption_percentile: float = 99.0
     absorption_close_ticks: int = 2
+    #: SPEC-0008 G-7: сигналов детектора в среднем на торговый день окна норм
+    #: (``None`` — без бюджета); порог поднимается, пока находок не больше бюджета.
+    daily_budget: dict[str, float | None] = field(
+        default_factory=lambda: dict(DEFAULT_DAILY_BUDGET)
+    )
     regimes: dict[str, dict[str, tuple[str, str]]] = field(
         default_factory=lambda: {m: dict(r) for m, r in DEFAULT_REGIMES.items()}
     )
@@ -250,6 +264,13 @@ class SignalsConfig:
     def from_raw(cls, raw: dict[str, Any]) -> SignalsConfig:
         redis_raw = raw.get("redis", {}) or {}
         regimes = {m: dict(r) for m, r in DEFAULT_REGIMES.items()}
+        budget: dict[str, float | None] = dict(DEFAULT_DAILY_BUDGET)
+        for name, value in (raw.get("daily_budget", {}) or {}).items():
+            if name not in DEFAULT_DAILY_BUDGET:
+                raise ValueError(f"signals.daily_budget: неизвестный детектор {name!r}")
+            budget[name] = None if value is None else float(value)
+            if value is not None and float(value) < 0:
+                raise ValueError(f"signals.daily_budget.{name}: бюджет не может быть < 0")
         for market, items in (raw.get("regimes", {}) or {}).items():
             regimes[market] = {name: (str(v[0]), str(v[1])) for name, v in items.items()}
         return cls(
@@ -273,6 +294,7 @@ class SignalsConfig:
             stacked_level_percentile=float(raw.get("stacked_level_percentile", 50.0)),
             absorption_percentile=float(raw.get("absorption_percentile", 99.0)),
             absorption_close_ticks=int(raw.get("absorption_close_ticks", 2)),
+            daily_budget=budget,
             regimes=regimes,
         )
 
