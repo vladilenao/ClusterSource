@@ -22,6 +22,7 @@ from cluster_source.autoload import REFRESH_CALENDAR_GAP
 from cluster_source.config import AppConfig, Instrument, InstrumentType, SignalsConfig
 from cluster_source.database import IssTapeRepository, MarketDataRepository
 from cluster_source.iss import ISS_BASE, MSK, IssClient
+from cluster_source.quality import NO_SCHEDULE, SessionState
 
 logger = logging.getLogger(__name__)
 
@@ -460,6 +461,28 @@ class Regimes:
             if start <= moment < end:
                 return regime
         return None
+
+    def session(self, moment: datetime, market: str) -> SessionState:
+        """Блок сессии момента для сторожа тишины (SPEC-0004 G-5).
+
+        Блок — подряд идущие интервалы с режимом, кроме аукциона; ``since`` —
+        начало блока. Нет расписания на день — :data:`NO_SCHEDULE`.
+        """
+        intervals = self._day(market, moment.astimezone(MSK).date())
+        if not intervals:
+            return NO_SCHEDULE
+        blocks: list[tuple[datetime, datetime]] = []
+        for start, end, regime in sorted(intervals):
+            if regime == AUCTION:
+                continue
+            if blocks and start <= blocks[-1][1]:
+                blocks[-1] = (blocks[-1][0], max(blocks[-1][1], end))
+            else:
+                blocks.append((start, end))
+        for start, end in blocks:
+            if start <= moment < end:
+                return SessionState(known=True, since=start)
+        return SessionState(known=True, since=None)
 
     def labels(self, stamps: pd.Series, market: str) -> np.ndarray:
         """Режимы серии моментов (векторно); ``""`` — вне режимов."""

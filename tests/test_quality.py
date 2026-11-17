@@ -15,6 +15,7 @@ from cluster_source.collector import DataCollector
 from cluster_source.config import AppConfig, Instrument, InstrumentType
 from cluster_source.database import MarketDataRepository
 from cluster_source.quality import (
+    NO_SCHEDULE,
     REASON_BACKLOG,
     REASON_CONTRACT_ROLL,
     REASON_DEALER_LEAK,
@@ -27,6 +28,7 @@ from cluster_source.quality import (
     STATE_DEGRADED,
     STATE_OK,
     InstrumentQuality,
+    SessionState,
     minutes_between,
 )
 from cluster_source.reader import get_data_state, get_degraded_minutes
@@ -204,6 +206,71 @@ async def test_silence_during_normal_trading(
     assert cols["SBER"].quality.since(REASON_STREAM_SILENCE) == last
     await hub._route(trade("F_SBER", at=clock()), ROUTES)
     assert not cols["SBER"].quality.is_active(REASON_STREAM_SILENCE)
+
+
+async def test_silence_only_inside_session(share_config: AppConfig, clock: Clock) -> None:
+    """SPEC-0004 G-5 (A-6): тишина только внутри сессии по расписанию дня.
+
+    Живой случай 2026-11-14: после конца сессии выходного дня T-Invest оставил
+    NORMAL_TRADING, и тишина RM/CBOM/GL тянулась до понедельника (12–15 ч).
+    """
+    cols = {i.storage_name: make_collector(share_config, i, clock) for i in (SBER, GAZP)}
+    state: dict[str, SessionState] = {"now": SessionState(known=True, since=T0)}
+
+    async def factory(instruments: Sequence[Instrument], resolve: bool) -> HubConnection:
+        raise AssertionError("в тестах сторожа соединение не открывается")
+
+    def session(instrument: Instrument, moment: datetime) -> SessionState:
+        if state["now"] is None:
+            raise RuntimeError("БД расписания недоступна")
+        return state["now"]
+
+    hub = StreamHub(list(cols.values()), factory, now=clock, session=session)
+
+    async def check_after(seconds: float) -> None:
+        # Пинги сервера держат соединение живым (иначе сторож сочтёт стрим мёртвым).
+        hub._last_frame_at = clock()
+        hub.check(clock.advance(seconds))
+
+    sber = cols["SBER"]
+    open_conn(hub)
+    hub._on_trading_status(SimpleNamespace(figi="F_SBER", trading_status=NORMAL, time=T0), ROUTES)
+    for _ in range(30):  # порог 60 с
+        clock.advance(0.2)
+        await hub._route(trade("F_SBER", at=clock()), ROUTES)
+    last = clock()
+    await check_after(61)
+    assert sber.quality.since(REASON_STREAM_SILENCE) == last  # внутри сессии — как раньше
+
+    # Сессия кончилась, статус всё ещё NORMAL_TRADING: начатая тишина закрывается.
+    state["now"] = SessionState(known=True, since=None)
+    await check_after(5)
+    assert not sber.quality.is_active(REASON_STREAM_SILENCE)
+    for _ in range(24):  # и до новой сессии не начинается
+        await check_after(150)
+    assert not sber.quality.is_active(REASON_STREAM_SILENCE)
+
+    # Новая сессия: отсчёт от её начала, а не от последней сделки прошлой.
+    start = clock.advance(5)
+    state["now"] = SessionState(known=True, since=start)
+    await check_after(30)
+    assert not sber.quality.is_active(REASON_STREAM_SILENCE)
+    await check_after(31)
+    assert sber.quality.since(REASON_STREAM_SILENCE) == start
+    await hub._route(trade("F_SBER", at=clock()), ROUTES)
+
+    # Расписания на день нет — правило по статусу (G-4), как без расписания.
+    state["now"] = NO_SCHEDULE
+    last = clock()
+    await check_after(sber.silence_threshold() + 1)  # пауза между сессиями подняла порог
+    assert sber.quality.since(REASON_STREAM_SILENCE) == last
+    await hub._route(trade("F_SBER", at=clock()), ROUTES)
+
+    # Ошибка чтения расписания не роняет сторожа: как без расписания.
+    state["now"] = None  # type: ignore[assignment]
+    last = clock()
+    await check_after(sber.silence_threshold() + 1)
+    assert sber.quality.since(REASON_STREAM_SILENCE) == last
 
 
 async def test_silence_counted_from_listening_start(

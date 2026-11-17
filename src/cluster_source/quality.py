@@ -18,8 +18,24 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from typing import NamedTuple
 
 logger = logging.getLogger(__name__)
+
+
+class SessionState(NamedTuple):
+    """Торговая сессия момента по расписанию дня (SPEC-0004 G-5, SPEC-0012).
+
+    ``known`` — у дня есть расписание; ``since`` — начало текущего блока сессии,
+    ``None`` — момент вне сессии (после конца, клиринг, аукцион).
+    """
+
+    known: bool
+    since: datetime | None
+
+
+#: Расписания на день нет — тишина по торговому статусу (G-4), как без расписания.
+NO_SCHEDULE = SessionState(known=False, since=None)
 
 STATE_OK = "OK"
 STATE_DEGRADED = "DEGRADED"

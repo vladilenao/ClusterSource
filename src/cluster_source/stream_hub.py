@@ -32,10 +32,12 @@ from typing import Any
 from cluster_source.collector import DataCollector
 from cluster_source.config import Instrument
 from cluster_source.quality import (
+    NO_SCHEDULE,
     REASON_CONTRACT_ROLL,
     REASON_LATENCY,
     REASON_STREAM_GAP,
     REASON_SUBSCRIPTION_FAILED,
+    SessionState,
     is_normal_trading,
 )
 
@@ -103,8 +105,12 @@ class StreamHub:
         factory: ConnectionFactory,
         *,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        session: Callable[[Instrument, datetime], SessionState] | None = None,
     ) -> None:
         self._collectors = {c.instrument.storage_name: c for c in collectors}
+        #: SPEC-0004 G-5: сессия момента по расписанию (тишина только внутри неё).
+        self._session = session
+        self._session_error_logged = False
         self._factory = factory
         self._now = now
         self._running = False
@@ -376,11 +382,23 @@ class StreamHub:
                 if collector.instrument.is_contract_storage and name not in mirrored:
                     continue
                 if name in routed or name in mirrored:
-                    collector.check_silence(now)
+                    collector.check_silence(now, self._session_of(collector.instrument, now))
             self._check_dead_stream(now)
         for collector in self._collectors.values():
             collector.close_minutes(now)
             collector.quality.tick(now)
+
+    def _session_of(self, instrument: Instrument, now: datetime) -> SessionState:
+        """Сессия по расписанию; ошибка чтения — как без расписания (сторож не падает)."""
+        if self._session is None:
+            return NO_SCHEDULE
+        try:
+            return self._session(instrument, now)
+        except Exception as exc:  # noqa: BLE001
+            if not self._session_error_logged:
+                logger.warning("Расписание для сторожа тишины недоступно: %s", exc)
+                self._session_error_logged = True
+            return NO_SCHEDULE
 
     def _check_latency(self, now: datetime) -> None:
         while self._lags and (now - self._lags[0][0]).total_seconds() > LATENCY_WINDOW_SEC:

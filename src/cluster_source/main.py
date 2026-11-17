@@ -726,7 +726,14 @@ async def amain(config: AppConfig) -> int:
         startup_storages = []
 
     # SPEC-0009: одно стрим-соединение на все инструменты (лимит T-Invest — 16).
-    hub = StreamHub(collectors, make_connection_factory(config, repos))
+    # SPEC-0012: режимы и сессии по расписанию — общие для сигналов и сторожа тишины.
+    regimes = Regimes(config.signals, IssTapeRepository(config.storage_root))
+    hub = StreamHub(
+        collectors,
+        make_connection_factory(config, repos),
+        # SPEC-0004 G-5: тишина считается только внутри сессии по расписанию дня.
+        session=lambda instrument, moment: regimes.session(moment, final_mod.market_of(instrument)),
+    )
     reconciler: Reconciler | None = None
 
     async def apply_storages(storages: list[Instrument]) -> None:
@@ -778,7 +785,7 @@ async def amain(config: AppConfig) -> int:
             {c.instrument.storage_name: c for c in collectors},
             signal_repo,
             secid_of,
-            regimes=Regimes(config.signals, IssTapeRepository(config.storage_root)),
+            regimes=regimes,
         )
         for collector in collectors:
             collector.tick_listener = engine.feed  # SPEC-0008 G-2: не блокирует сбор
@@ -823,6 +830,7 @@ async def amain(config: AppConfig) -> int:
     async def nightly() -> None:
         async with maintenance_lock:
             await run_maintenance(state["config"], repos, gate=archive_gate)
+            regimes.clear()  # расписание на новые дни загружено обслуживанием
             if engine is not None:  # SPEC-0008: нормы по новым FINAL-дням и сводка за сутки
                 await engine.refresh_norms()
                 await engine.log_daily_stats(datetime.now(UTC).date() - timedelta(days=1))

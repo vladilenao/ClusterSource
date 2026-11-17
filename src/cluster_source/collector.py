@@ -35,12 +35,14 @@ from cluster_source.config import (
 )
 from cluster_source.database import MarketDataRepository
 from cluster_source.quality import (
+    NO_SCHEDULE,
     REASON_BACKLOG,
     REASON_DEALER_LEAK,
     REASON_STREAM_SILENCE,
     REASON_UNKNOWN_DIRECTION,
     REASON_WRITE_FAILURE,
     InstrumentQuality,
+    SessionState,
     is_normal_trading,
     minute_floor,
 )
@@ -231,16 +233,29 @@ class DataCollector:
         p95 = statistics.quantiles(self._intervals, n=20)[-1]
         return min(SILENCE_MAX_SEC, max(SILENCE_MIN_SEC, SILENCE_FACTOR * p95))
 
-    def check_silence(self, now: datetime) -> None:
+    def check_silence(self, now: datetime, session: SessionState = NO_SCHEDULE) -> None:
         """Сторож хаба: тишина при ``NORMAL_TRADING`` дольше порога — деградация (G-4).
 
-        Отсчёт — от последней сделки, перехода в ``NORMAL_TRADING`` или начала
-        прослушивания, что позже: время до подписки покрыто ``stream_gap``.
+        Отсчёт — от последней сделки, перехода в ``NORMAL_TRADING``, начала
+        прослушивания или начала сессии, что позже: время до подписки покрыто
+        ``stream_gap``. Вне сессии по расписанию тишины нет (G-5).
         """
         if self.listening_since is None or not is_normal_trading(self.trading_status):
             return
+        if session.known and session.since is None:
+            # SPEC-0004 G-5: вне сессии T-Invest может держать NORMAL_TRADING до утра.
+            if self.quality.is_active(REASON_STREAM_SILENCE):
+                self.quality.end(REASON_STREAM_SILENCE, now)
+            return
         candidates = [
-            t for t in (self.last_trade_at, self.trading_status_since, self.listening_since) if t
+            t
+            for t in (
+                self.last_trade_at,
+                self.trading_status_since,
+                self.listening_since,
+                session.since,
+            )
+            if t
         ]
         last_activity = max(candidates)
         if (now - last_activity).total_seconds() > self.silence_threshold():

@@ -270,7 +270,7 @@ async def test_stream_opens_before_startup_maintenance(
     class FakeHub:
         tickers: dict[str, str] = {}
 
-        def __init__(self, *_: Any) -> None:
+        def __init__(self, *_: Any, **__: Any) -> None:
             pass
 
         async def run(self) -> None:

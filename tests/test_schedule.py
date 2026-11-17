@@ -92,6 +92,7 @@ from types import SimpleNamespace  # noqa: E402
 from cluster_source.config import Instrument, InstrumentType, SignalsConfig  # noqa: E402
 from cluster_source.database import MarketDataRepository  # noqa: E402
 from cluster_source.iss import MSK  # noqa: E402
+from cluster_source.quality import NO_SCHEDULE, SessionState  # noqa: E402
 from cluster_source.schedule import (  # noqa: E402
     Regimes,
     check_iss_session_schedule,
@@ -216,6 +217,23 @@ async def test_regimes_from_schedule_with_fallback(repo: IssTapeRepository) -> N
         [msk(WEEKDAY, "06:55"), msk(WEEKDAY, "12:00"), msk(other, "06:55")]
     ).dt.tz_convert(UTC)
     assert list(regimes.labels(stamps, "shares")) == ["auction", "main", "morning"]
+
+
+async def test_regimes_session_blocks(repo: IssTapeRepository) -> None:
+    """SPEC-0004 G-5 (A-6): блоки сессии для сторожа тишины — без аукционов, подряд слиты."""
+    rows = intervals_from_days([SHARES_DAY])[WEEKDAY]
+    repo.replace_sessions("shares", WEEKDAY, "tinvest", "moex_x", rows, "now")
+    regimes = Regimes(SignalsConfig(), repo)
+    session = regimes.session
+    assert session(msk(WEEKDAY, "06:55"), "shares") == SessionState(True, None)  # аукцион
+    assert session(msk(WEEKDAY, "07:30"), "shares") == SessionState(True, msk(WEEKDAY, "07:00"))
+    # утро и основная идут подряд — один блок, отсчёт не сбрасывается в 09:00
+    assert session(msk(WEEKDAY, "12:00"), "shares") == SessionState(True, msk(WEEKDAY, "07:00"))
+    assert session(msk(WEEKDAY, "18:57"), "shares") == SessionState(True, None)  # закрытие
+    assert session(msk(WEEKDAY, "20:00"), "shares") == SessionState(True, msk(WEEKDAY, "19:00"))
+    assert session(msk(WEEKDAY, "23:49:30"), "shares").since == msk(WEEKDAY, "19:00")
+    assert session(msk(WEEKDAY, "23:55"), "shares") == SessionState(True, None)  # после конца
+    assert session(msk("2026-10-14", "12:00"), "shares") == NO_SCHEDULE  # нет расписания
 
 
 async def test_norms_use_schedule_regimes(share_config: AppConfig) -> None:
