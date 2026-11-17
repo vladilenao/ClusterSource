@@ -31,7 +31,9 @@ cluster-source
 
 | Путь | Содержимое | Можно удалять |
 |------|------------|---------------|
-| `./cluster_source.log` | Лог (дописывается, без ротации) | да, при остановленном процессе |
+| `logs/cluster_source.log` | Лог текущего дня (SPEC-0015) | нет — его держит процесс |
+| `logs/cluster_source.log.YYYY-MM-DD.gz` | Лог прошедших дней; ротация в полночь местного времени, хранится `log.retention_days` (180) файлов, старые удаляются сами. Читать `zgrep`/`zcat` | да |
+| `./cluster_source.log` | Лог до SPEC-0015 (с 05.09 по 17.11.2026); перенос по дням — `python -m cluster_source.logsetup split cluster_source.log` при остановленном процессе | да, после переноса |
 | `{data_dir}/history/_sqlite/*.sqlite3` (+ `-wal`, `-shm`) | Горячее хранилище | нет, если данные не заархивированы |
 | `{data_dir}/history/{storage}/*.parquet` | Холодное хранилище | да — день будет догружен, если входит в `history_check_days` и отсутствует в SQLite |
 | `{data_dir}/history/_sqlite/_iss.sqlite3` | Лента Мосбиржи текущего дня и статусы полноты | **нет**: ISS отдаёт только текущий день |

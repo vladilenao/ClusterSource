@@ -41,6 +41,7 @@ from cluster_source.config import (
 from cluster_source.contracts import contract_of
 from cluster_source.database import IssTapeRepository, MarketDataRepository, SignalRepository
 from cluster_source.iss import MSK, HttpIssClient, IssCollector
+from cluster_source.logsetup import setup_logging
 from cluster_source.quality import REASON_BACKLOG, REASON_WRITE_FAILURE
 from cluster_source.reconcile import Reconciler
 from cluster_source.schedule import Regimes
@@ -108,18 +109,6 @@ CLEANUP_RETRY_SEC = 1800.0
 CLEANUP_MAX_PASSES = 48
 #: SPEC-0014: справочник фьючерсов для хранилищ контрактов при запуске — не дольше.
 STORAGES_TIMEOUT_SEC = 20.0
-
-
-def setup_logging() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        handlers=[
-            logging.FileHandler("cluster_source.log", encoding="utf-8"),
-            logging.StreamHandler(sys.stdout),
-        ],
-        force=True,
-    )
 
 
 async def _resolve_stream_figi(
@@ -929,9 +918,10 @@ def prevent_idle_sleep(config: AppConfig) -> subprocess.Popen[bytes] | None:
 
 
 def main() -> int:
-    setup_logging()
+    setup_logging()  # до разбора конфига — только stdout
     config_path = Path("config.local.yaml") if Path("config.local.yaml").exists() else CONFIG_PATH
     config = AppConfig.from_yaml(config_path)
+    setup_logging(config.log)  # SPEC-0015: файл с суточной ротацией
     prevent_idle_sleep(config)
     if not config.token or config.token == "your-token-here":
         logger.warning(

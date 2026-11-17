@@ -123,6 +123,15 @@
         }
       }
     },
+    "log": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Лог процесса, SPEC-0015: суточная ротация в полночь местного времени, прошедшие дни — .YYYY-MM-DD.gz.",
+      "properties": {
+        "dir": {"type": "string", "default": "logs", "description": "Каталог лога (относительно рабочего каталога процесса)."},
+        "retention_days": {"type": "integer", "minimum": 1, "default": 180, "description": "Сколько файлов прошедших дней хранить."}
+      }
+    },
     "keep_awake": {
       "type": "boolean",
       "default": true,

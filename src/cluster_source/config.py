@@ -192,6 +192,14 @@ class IssConfig:
 
 
 @dataclass(frozen=True)
+class LogConfig:
+    """Лог процесса: каталог и срок хранения прошедших дней (SPEC-0015)."""
+
+    dir: Path = Path("logs")
+    retention_days: int = 180
+
+
+@dataclass(frozen=True)
 class RedisConfig:
     """Redis робота для событий ClusterSource (SPEC-0008). Пароль — только из
     переменной окружения ``CLUSTER_SOURCE_REDIS_PASSWORD``."""
@@ -314,6 +322,7 @@ class AppConfig:
     #: SPEC-0014: сколько ближайших контрактов непрерывного фьючерса хранить отдельно
     #: (0 — не хранить); ``contracts`` инструмента важнее.
     futures_contracts: int = 2
+    log: LogConfig = field(default_factory=LogConfig)
 
     def contracts_of(self, instrument: Instrument) -> int:
         """Число хранимых контрактов актива (SPEC-0014)."""
@@ -361,6 +370,10 @@ class AppConfig:
         batch_raw = raw.get("batch", {})
         arch_raw = raw.get("archiver", {})
         iss_raw = raw.get("iss", {})
+        log_raw = raw.get("log", {}) or {}
+        retention_days = int(log_raw.get("retention_days", 180))
+        if retention_days < 1:
+            raise ValueError(f"log.retention_days должен быть ≥ 1, задано {retention_days}")
 
         return cls(
             token=token_value,
@@ -382,6 +395,7 @@ class AppConfig:
             instruments=instruments,
             signals=SignalsConfig.from_raw(raw.get("signals", {}) or {}),
             futures_contracts=futures_contracts,
+            log=LogConfig(dir=Path(str(log_raw.get("dir", "logs"))), retention_days=retention_days),
         )
 
     @property

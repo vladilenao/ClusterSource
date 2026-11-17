@@ -63,7 +63,7 @@ cluster-source            # entrypoint from pyproject
 python -m cluster_source.main
 ```
 
-Logs go to `cluster_source.log` and stdout.
+Logs go to stdout and `logs/cluster_source.log`, rotated daily at local midnight into `logs/cluster_source.log.YYYY-MM-DD.gz` (kept `log.retention_days`, default 180; SPEC-0015). Read old days with `zgrep`.
 
 ## Development
 
