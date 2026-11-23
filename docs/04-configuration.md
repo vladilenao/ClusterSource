@@ -33,7 +33,7 @@ check-jsonschema --schemafile docs/contracts/schemas/config.schema.json config.y
 | `history_check_days` | integer ≥ 1 | `14` | `history_check_days` | догрузка | Окно в днях (включая сегодняшний) для догрузки отсутствующих и перекачки отмеченных дней; более старые отметки снимаются |
 | `futures_contracts` | integer, 0 или ≥ 2 | `2` | `futures_contracts` | `contracts.contract_storages` | Сколько ближайших контрактов каждого непрерывного фьючерса хранить отдельно ([SPEC-0014](specs/0014-roll-by-volume-and-contracts.md)); 0 — не хранить |
 | `iss.enabled` | boolean | `true` | `iss.enabled` | `amain` | Собирать ленту Мосбиржи из ISS ([SPEC-0003](specs/0003-iss-collection.md)) |
-| `iss.poll_interval_sec` | number | `60` | `iss.poll_interval_sec` | `IssCollector` | Пауза между циклами догонки ленты, с |
+| `iss.poll_interval_sec` | number | `60` | `iss.poll_interval_sec` | `IssCollector` | Пауза между циклами догонки ленты, с (только когда оба рынка догнаны, SPEC-0003 G-6) |
 | `signals.enabled` | boolean | `false` | `signals.enabled` | `amain` | Сигналы по объёмам и их публикация в Redis Stream ([SPEC-0008](specs/0008-volume-signals.md)) |
 | `signals.redis.host` / `port` / `db` | string / integer / integer | `127.0.0.1` / `6379` / `0` | `signals.redis.*` | `EventPublisher` | Redis робота; пароль — только переменная окружения `CLUSTER_SOURCE_REDIS_PASSWORD` |
 | `signals.redis.stream` | string | `cluster.events` | `signals.redis.stream` | `EventPublisher` | Redis Stream событий ([AsyncAPI](contracts/asyncapi/cluster-source-events.asyncapi.yaml)) |

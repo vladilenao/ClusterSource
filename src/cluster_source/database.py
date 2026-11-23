@@ -1052,6 +1052,12 @@ class IssTapeRepository:
             )
             conn.commit()
 
+    def set_feed_head(self, market: str, head: str) -> None:
+        """Меняет первую сделку ленты, не трогая курсор (SPEC-0003 G-7)."""
+        with self.session() as conn:
+            conn.execute("UPDATE iss_feed_state SET head = ? WHERE market = ?", (head, market))
+            conn.commit()
+
     def set_caught_up(self, market: str, caught_up: bool) -> None:
         with self.session() as conn:
             conn.execute(

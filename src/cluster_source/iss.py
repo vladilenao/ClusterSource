@@ -25,6 +25,12 @@ ISS отвечает пустыми страницами, и 2026-10-12 обе �
 дня. Курсор по номеру сделки (акции) или ``RECNO`` (FORTS) этого не имеет.
 Конец ленты — пустой ответ, подтверждённый повторным запросом; ложный конец
 ничего не теряет: следующий цикл продолжает с того же курсора.
+
+Проход рынка ограничен ``CATCH_UP_SLICE_SEC`` (SPEC-0003 G-6): у живого края
+активного рынка при медленном ISS каждый ответ непустой, и конец ленты может
+не наступать часами — 23.11 так FORTS 6,5 ч не пускал очередь к акциям.
+Смена первой сделки ленты без смены даты — повтор сделок в начале ленты, а не
+новый день (G-7).
 """
 
 from __future__ import annotations
@@ -38,6 +44,7 @@ import zlib
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -74,6 +81,10 @@ EMPTY_RETRY_SEC = 2.0
 CURSOR_COLUMNS: dict[str, str] = {"shares": "TRADENO", "forts": "RECNO"}
 CURSOR_PARAMS: dict[str, str] = {"shares": "tradeno", "forts": "recno"}
 LOG_EVERY_ROWS = 100_000
+#: SPEC-0003 G-6: проход догонки рынка не дольше этого, затем очередь другого рынка.
+CATCH_UP_SLICE_SEC = 60.0
+#: SPEC-0003 G-7: столько страниц от начала ленты ищется прежняя первая сделка.
+PREFIX_MAX_PAGES = 20
 HOUSEKEEPING_INTERVAL_SEC = 3600.0
 HTTP_ATTEMPTS = 6
 MAX_HTTP_BACKOFF_SEC = 60.0
@@ -247,12 +258,14 @@ class IssCollector:
         *,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = monotonic,
     ) -> None:
         self._config = config
         self._repo = repo
         self._client = client
         self._now = now
         self._sleep = sleep
+        self._clock = clock
         self._raw_dir = config.storage_root / "_iss_raw"
 
     async def run(self) -> None:
@@ -274,9 +287,10 @@ class IssCollector:
         next_housekeeping = 0.0
         loop = asyncio.get_running_loop()
         while True:
+            behind = False
             for market in TRADES_URLS:
                 try:
-                    await self.poll_market(market)
+                    behind = await self.poll_market(market) or behind
                 except Exception as exc:  # noqa: BLE001 - не роняем сборщик из-за одного рынка
                     logger.error("ISS %s: ошибка цикла сбора: %s", market, exc)
             if loop.time() >= next_housekeeping:
@@ -285,7 +299,8 @@ class IssCollector:
                 except Exception as exc:  # noqa: BLE001
                     logger.error("ISS: ошибка обслуживания ленты: %s", exc)
                 next_housekeeping = loop.time() + HOUSEKEEPING_INTERVAL_SEC
-            await self._sleep(self._config.iss.poll_interval_sec)
+            # SPEC-0003 G-6: пока рынок не догнан, следующий круг — без паузы опроса.
+            await self._sleep(PAGE_PAUSE_SEC if behind else self._config.iss.poll_interval_sec)
 
     async def housekeeping(self) -> None:
         """Выгрузка зависших лент, импорт сырых файлов этапа 1, проверка полноты."""
@@ -309,13 +324,22 @@ class IssCollector:
         trades = data.get("trades") or {}
         return list(trades.get("columns") or []), list(trades.get("data") or [])
 
-    async def poll_market(self, market: str) -> None:
-        """Догоняет ленту рынка с сохранённого курсора; обрабатывает смену дня."""
+    async def poll_market(self, market: str) -> bool:
+        """Догоняет ленту рынка с сохранённого курсора; обрабатывает смену дня.
+
+        Возвращает True, если проход прерван по времени и лента ещё не догнана
+        (SPEC-0003 G-6).
+        """
         columns, first = await self._fetch(market, None, 1)
         if not first:
-            return
+            return False
         head, feed_date = _head(columns, first[0])
         state = await asyncio.to_thread(self._repo.feed_state, market)
+        if state is not None and state["head"] != head and state["feed_date"] == feed_date:
+            # SPEC-0003 G-7: та же дата — ISS поставил сделки в начало ленты, день не сменился.
+            await self._read_prefix(market, feed_date, str(state["head"]), head)
+            state = await asyncio.to_thread(self._repo.feed_state, market)
+            assert state is not None
         if state is None or state["head"] != head:
             if state is not None:
                 await self._finish_feed(market, state)
@@ -323,19 +347,76 @@ class IssCollector:
             await asyncio.to_thread(self._repo.start_feed, market, head, feed_date)
             state = {"offset": 0, "last": None, "feed_date": feed_date}
         last = state["last"]
-        await self._catch_up(
+        return await self._catch_up(
             market, feed_date, int(str(state["offset"])), None if last is None else str(last)
         )
 
+    async def _read_prefix(self, market: str, feed_date: str, old_head: str, head: str) -> None:
+        """Сохраняет сделки, поставленные ISS в начало ленты до прежней первой (G-7).
+
+        23.11 в 10:27 МСК ISS поставил в начало ленты FORTS повтор 52 191 сделки
+        выходных. Прежний курсор остаётся: дальше прежней головы лента та же.
+        Прежняя голова не нашлась в ``PREFIX_MAX_PAGES`` страницах — лента
+        перечитывается с начала (дубли отсекает ключ, G-4), день не выгружается.
+        """
+        old_tradeno, _, old_systime = old_head.partition("|")
+        cursor: str | None = None
+        seen = 0
+        inserted = 0
+        for _ in range(PREFIX_MAX_PAGES):
+            columns, rows = await self._fetch(market, cursor, PAGE)
+            if not rows:
+                break
+            i_no, i_sys = columns.index("TRADENO"), columns.index("SYSTIME")
+            stop = next(
+                (
+                    i
+                    for i, row in enumerate(rows)
+                    if str(row[i_no]) == old_tradeno and str(row[i_sys]) == old_systime
+                ),
+                None,
+            )
+            chunk = rows if stop is None else rows[:stop]
+            seen += len(chunk)
+            inserted += await asyncio.to_thread(
+                self._repo.stage_rows, normalize_trades(market, feed_date, columns, chunk)
+            )
+            if stop is not None:
+                await asyncio.to_thread(self._repo.set_feed_head, market, head)
+                logger.warning(
+                    "ISS_FEED_PREPENDED %s %s: первая сделка ленты сменилась без смены дня;"
+                    " в начале ленты %d сделок, новых из них %d; догонка — с прежнего курсора",
+                    market,
+                    feed_date,
+                    seen,
+                    inserted,
+                )
+                return
+            cursor = str(rows[-1][columns.index(CURSOR_COLUMNS[market])])
+            await self._sleep(PAGE_PAUSE_SEC)
+        logger.warning(
+            "ISS_FEED_PREPENDED %s %s: первая сделка ленты сменилась без смены дня, прежняя"
+            " не найдена в первых %d страницах; лента перечитывается с начала",
+            market,
+            feed_date,
+            PREFIX_MAX_PAGES,
+        )
+        await asyncio.to_thread(self._repo.start_feed, market, head, feed_date)
+
     async def _catch_up(self, market: str, feed_date: str, offset: int, cursor: str | None) -> bool:
-        """Читает ленту от курсора до конца; возвращает True, если конец достигнут.
+        """Читает ленту от курсора; возвращает True, если проход прерван по времени.
 
         Каждая страница и курсор сохраняются в одной транзакции. Конец ленты —
-        пустой ответ, подтверждённый ``EMPTY_CONFIRMATIONS`` раз.
+        пустой ответ, подтверждённый ``EMPTY_CONFIRMATIONS`` раз. Проход не
+        дольше ``CATCH_UP_SLICE_SEC`` (SPEC-0003 G-6): иначе у живого края
+        активного рынка при медленном ISS он не кончается и другой рынок стоит.
         """
         added = 0
         empty = 0
         reached_end = False
+        cut = False
+        last_trade = ""
+        deadline = self._clock() + CATCH_UP_SLICE_SEC  # SPEC-0003 G-6
         while True:
             columns, rows = await self._fetch(market, cursor, PAGE)
             if not rows:
@@ -351,15 +432,31 @@ class IssCollector:
             normalized = normalize_trades(market, feed_date, columns, rows)
             await asyncio.to_thread(self._repo.append_page, market, normalized, offset, cursor)
             added += len(rows)
+            if normalized:
+                last_trade = str(normalized[-1]["timestamp"])
             if added % LOG_EVERY_ROWS < len(rows):
                 logger.info(
                     "ISS %s %s: догоняю ленту, +%d, всего %d", market, feed_date, added, offset
                 )
+            if self._clock() >= deadline:  # SPEC-0003 G-6: очередь другого рынка
+                cut = True
+                break
             await self._sleep(PAGE_PAUSE_SEC)
         await asyncio.to_thread(self._repo.set_caught_up, market, reached_end)
-        if added:
+        if cut:
+            logger.info(
+                "ISS_PASS_LIMIT %s %s: проход ограничен %.0f с, +%d сделок, всего %d,"
+                " последняя сделка %s; лента не догнана, очередь другого рынка",
+                market,
+                feed_date,
+                CATCH_UP_SLICE_SEC,
+                added,
+                offset,
+                last_trade,
+            )
+        elif added:
             logger.info("ISS %s %s: +%d сделок, всего %d", market, feed_date, added, offset)
-        return reached_end
+        return cut
 
     async def _finish_feed(self, market: str, state: dict[str, object]) -> None:
         """Закрывает прежнюю ленту при смене дня в ISS.

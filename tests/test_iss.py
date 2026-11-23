@@ -574,3 +574,157 @@ async def test_verify_cutoff_uses_schedule_end(
     )  # fmt: skip
     await collector(share_config, iss_repo, fake, now=now).verify_pending()
     assert iss_repo.day_status("forts", "2026-10-12", KIND_TRADE_DATE) == STATUS_COMPLETE
+
+
+# --------------------------------------------------------------------------- #
+# A-7: проход рынка ограничен по времени (G-6)
+# --------------------------------------------------------------------------- #
+class _Stop(BaseException):  # как CancelledError: не ловится обработчиком рынка
+    pass
+
+
+def ticking_clock(step: float = 25.0) -> Any:
+    """Монотонные часы: каждое обращение — на ``step`` секунд позже."""
+    ticks = [0.0]
+
+    def clock() -> float:
+        ticks[0] += step
+        return ticks[0]
+
+    return clock
+
+
+class LiveIss(FakeIss):
+    """Живой край активного рынка: каждый запрос FORTS с курсором приносит новые сделки."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.next_recno = 1000
+        self.forts_calls = 0
+
+    async def get_json(self, url: str, params: dict[str, str]) -> dict[str, Any]:
+        if "/futures/" in url and "recno" in params:
+            self.forts_calls += 1
+            if self.forts_calls == 1:  # пока FORTS читается, у акций появились сделки
+                self.feeds["shares"] += [share(200), share(201)]
+            self.feeds["forts"].append(fut(self.next_recno))
+            self.next_recno += 1
+        return await super().get_json(url, params)
+
+
+async def test_busy_market_does_not_starve_other_market(
+    share_config: AppConfig, iss_repo: IssTapeRepository, caplog: pytest.LogCaptureFixture
+) -> None:
+    """SPEC-0003 G-6: живой край FORTS не останавливает акции; круг без паузы, пока не догнано.
+
+    Инцидент 23.11: ответ ISS дольше паузы между пачками задержанных сделок, каждый ответ
+    FORTS непустой, конец ленты не наступал, и акции не опрашивались 6,5 ч.
+    """
+    fake = LiveIss()
+    fake.feeds["shares"] = [share(100 + i) for i in range(3)]
+    fake.feeds["forts"] = [fut(1), fut(2)]
+    sleeps: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) > 60:
+            raise _Stop
+
+    col = IssCollector(
+        share_config,
+        iss_repo,
+        fake,
+        now=lambda: datetime(2026, 10, 12, 17, 0, tzinfo=UTC),
+        sleep=sleep,
+        clock=ticking_clock(),
+    )
+    with caplog.at_level(logging.INFO), pytest.raises(_Stop):
+        await col._loop()
+
+    assert staged(iss_repo, "shares") == 5  # сделки акций, пришедшие во время FORTS, забраны
+    forts = iss_repo.feed_state("forts")
+    assert forts is not None
+    assert forts["caught_up"] is False
+    assert staged(iss_repo, "forts") == forts["offset"]  # без дублей и потерь
+    assert share_config.iss.poll_interval_sec not in sleeps  # рынок не догнан — без паузы
+    assert "ISS_PASS_LIMIT forts" in caplog.text
+
+
+async def test_pass_limit_keeps_cursor(
+    share_config: AppConfig, iss_repo: IssTapeRepository
+) -> None:
+    """SPEC-0003 G-6: прерванный по времени проход сохраняет курсор, следующий дочитывает."""
+    fake = FakeIss()
+    fake.feeds["shares"] = [share(100 + i) for i in range(10)]
+    col = IssCollector(
+        share_config,
+        iss_repo,
+        fake,
+        now=lambda: datetime(2026, 10, 12, 17, 0, tzinfo=UTC),
+        sleep=_no_sleep,
+        clock=ticking_clock(),
+    )
+    assert await col.poll_market("shares") is True  # 3 страницы по 2 строки за 75 с
+    state = iss_repo.feed_state("shares")
+    assert state is not None
+    assert (state["offset"], state["last"], state["caught_up"]) == (6, "105", False)
+
+    assert await col.poll_market("shares") is False
+    state = iss_repo.feed_state("shares")
+    assert state is not None
+    assert (state["offset"], state["last"], state["caught_up"]) == (10, "109", True)
+    assert staged(iss_repo) == 10
+
+
+# --------------------------------------------------------------------------- #
+# A-8: смена первой сделки ленты без смены дня (G-7)
+# --------------------------------------------------------------------------- #
+async def test_head_change_within_day_keeps_feed_and_cursor(
+    share_config: AppConfig, iss_repo: IssTapeRepository, caplog: pytest.LogCaptureFixture
+) -> None:
+    """SPEC-0003 G-7: сделки в начале ленты той же даты — не новый день.
+
+    Инцидент 23.11 10:27: ISS поставил в начало ленты FORTS повтор сделок выходных; это
+    сочли новым днём, лента ушла в Parquet и день перечитывался с начала.
+    """
+    fake = FakeIss()
+    fake.feeds["shares"] = [share(100 + i) for i in range(5)]
+    col = collector(share_config, iss_repo, fake)
+    await col.poll_market("shares")
+
+    fake.feeds["shares"] = [share(50), share(101), share(51)] + fake.feeds["shares"] + [share(105)]
+    with caplog.at_level(logging.WARNING):
+        await col.poll_market("shares")
+
+    assert not iss_repo.parquet_path("shares", "2026-10-12").exists()
+    assert iss_repo.day_status("shares", "2026-10-12", KIND_FEED) is None
+    state = iss_repo.feed_state("shares")
+    assert state is not None
+    assert state["head"] == "50|2026-10-12 10:00:00"
+    assert (state["offset"], state["last"], state["caught_up"]) == (6, "105", True)
+    assert staged(iss_repo) == 8  # 101 — повтор, не дубль (G-4)
+    assert "ISS_FEED_PREPENDED shares 2026-10-12" in caplog.text
+    assert "в начале ленты 3 сделок, новых из них 2" in caplog.text
+
+
+async def test_head_change_without_old_head_rereads_feed(
+    share_config: AppConfig,
+    iss_repo: IssTapeRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SPEC-0003 G-7: прежняя первая сделка не нашлась — лента перечитывается, день не закрыт."""
+    fake = FakeIss()
+    fake.feeds["shares"] = [share(100 + i) for i in range(5)]
+    col = collector(share_config, iss_repo, fake)
+    await col.poll_market("shares")
+
+    monkeypatch.setattr(iss, "PREFIX_MAX_PAGES", 1)
+    fake.feeds["shares"] = [share(50), share(51), share(52)] + fake.feeds["shares"]
+    await col.poll_market("shares")
+
+    assert not iss_repo.parquet_path("shares", "2026-10-12").exists()
+    assert iss_repo.day_status("shares", "2026-10-12", KIND_FEED) is None
+    state = iss_repo.feed_state("shares")
+    assert state is not None
+    assert (state["offset"], state["last"], state["caught_up"]) == (8, "104", True)
+    assert staged(iss_repo) == 8
