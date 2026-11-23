@@ -32,3 +32,6 @@ data/
 
 # Local secrets / machine-specific config
 config.local.yaml
+
+# Окружение процесса (ключи, пароли)
+.env
