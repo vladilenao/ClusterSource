@@ -59,6 +59,11 @@ FANOUT_CAPACITY = 100_000
 PAUSE_AFTER_DROP = timedelta(minutes=2)
 VERIFY_INTERVAL_SEC = 30.0
 FLUSH_INTERVAL_SEC = 1.0
+#: Пауза перед перезапуском упавшего цикла детекторов (SPEC-0008 G-8).
+RESTART_DELAY_SEC = 1.0
+PAUSE_OVERFLOW = "очередь детекторов переполнена"
+PAUSE_ENGINE_ERROR = "ошибка движка сигналов"
+PAUSE_ENGINE_RESTART = "перезапуск движка сигналов"
 
 STATUS_CONFIRMED = "CONFIRMED"
 STATUS_REVOKED = "REVOKED"
@@ -116,6 +121,8 @@ class SignalEngine:
         #: Почему детекторы инструмента выключены (SPEC-0016): нет записи — нормы не считались.
         self._off_reason: dict[str, str] = {}
         self.suppressed: Counter[str] = Counter()
+        #: Ошибки детекторов и выдачи с запуска (SPEC-0008 G-8).
+        self.errors = 0
 
     # ------------------------------------------------------------------ #
     # Разветвление потока (G-2)
@@ -127,12 +134,12 @@ class SignalEngine:
         except asyncio.QueueFull:
             self._pause(name, tick.timestamp)
 
-    def _pause(self, name: str, moment: datetime) -> None:
+    def _pause(self, name: str, moment: datetime, why: str = PAUSE_OVERFLOW) -> None:
         start = minute_floor(moment)
         until = start + PAUSE_AFTER_DROP
         previous = self._paused.get(name)
         if previous is None or previous[1] < start:
-            logger.warning("SIGNALS_PAUSED %s: очередь детекторов переполнена", name)
+            logger.warning("SIGNALS_PAUSED %s: %s", name, why)
             self._paused[name] = (start, until)
         else:
             self._paused[name] = (previous[0], max(previous[1], until))
@@ -194,6 +201,24 @@ class SignalEngine:
     # Детектирование и выдача
     # ------------------------------------------------------------------ #
     async def run(self) -> None:
+        """Цикл детекторов; не завершается из-за ошибки (SPEC-0008 G-8).
+
+        Ошибка одного тика или выдачи ловится в :meth:`process` / :meth:`flush`;
+        если цикл всё же упал, он перезапускается, а сигналы всех инструментов
+        приостанавливаются: тики из упавшей итерации потеряны.
+        """
+        while True:
+            try:
+                await self._loop()
+            except Exception:  # noqa: BLE001 - SPEC-0008 G-8: движок не умирает молча
+                self.errors += 1
+                logger.exception("SIGNAL_ENGINE_FAILED: цикл детекторов упал, перезапуск")
+                moment = self._now()
+                for name in self._instruments:
+                    self._pause(name, moment, PAUSE_ENGINE_RESTART)
+                await asyncio.sleep(RESTART_DELAY_SEC)
+
+    async def _loop(self) -> None:
         loop = asyncio.get_running_loop()
         next_flush = loop.time() + FLUSH_INTERVAL_SEC
         while True:
@@ -210,16 +235,33 @@ class SignalEngine:
 
     async def process(self, name: str, tick: Tick) -> None:
         now = self._now()
-        for detector in self._detectors.get(name, []):
-            for candidate in detector.on_tick(tick, now):
-                await self.emit(name, candidate)
+        try:
+            for detector in self._detectors.get(name, []):
+                for candidate in detector.on_tick(tick, now):
+                    await self.emit(name, candidate)
+        except Exception:  # noqa: BLE001 - SPEC-0008 G-8: один инструмент не роняет движок
+            self._fail(name, tick.timestamp)
 
     async def flush(self) -> None:
         now = self._now()
-        for name, detectors in self._detectors.items():
-            for detector in detectors:
-                for candidate in detector.flush(now):
-                    await self.emit(name, candidate)
+        # Копия: нормы могут пересчитаться, пока выдача ждёт записи.
+        for name, detectors in list(self._detectors.items()):
+            try:
+                for detector in detectors:
+                    for candidate in detector.flush(now):
+                        await self.emit(name, candidate)
+            except Exception:  # noqa: BLE001 - SPEC-0008 G-8: один инструмент не роняет движок
+                self._fail(name, now)
+
+    def _fail(self, name: str, moment: datetime) -> None:
+        """SPEC-0008 G-8: ошибка детектора или записи сигнала — ERROR и пауза инструмента.
+
+        Кандидаты этого тика/бара не выданы; детекторы сбрасываются (их состояние
+        могло остаться наполовину обновлённым), сигналы окна паузы — ``SUPPRESSED``.
+        """
+        self.errors += 1
+        logger.exception("SIGNAL_ENGINE_ERROR %s: сигнал не выдан", name)
+        self._pause(name, moment, PAUSE_ENGINE_ERROR)
 
     def gate(self, name: str, candidate: Candidate) -> str | None:
         """Причина отсева сигнала или ``None`` (SPEC-0008 G-3, SPEC-0001 G-1)."""

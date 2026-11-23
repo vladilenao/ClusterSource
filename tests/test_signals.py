@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -283,6 +285,125 @@ async def test_fanout_overflow_pauses_signals(
     assert engine._paused["SBER"] == (T0, T0 + timedelta(minutes=2))
     assert "SIGNALS_PAUSED SBER" in caplog.text
     assert engine.gate("SBER", candidate()) == "signals_paused"
+
+
+class EveryTick:
+    """Детектор: кандидат на каждый тик; считает сбросы."""
+
+    def __init__(self) -> None:
+        self.resets = 0
+
+    def reset(self) -> None:
+        self.resets += 1
+
+    def on_tick(self, t: Tick, now: datetime) -> list[Candidate]:
+        return [candidate(t.timestamp)]
+
+    def flush(self, now: datetime) -> list[Candidate]:
+        return []
+
+
+async def drain(engine: SignalEngine) -> None:
+    for _ in range(200):
+        if engine._queue.empty():
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)  # последний тик дописывается в to_thread
+
+
+async def test_engine_survives_signal_write_error(
+    cfg: AppConfig, caplog: pytest.LogCaptureFixture
+) -> None:
+    """SPEC-0008 G-8: ошибка записи сигнала (диск 20.11) не останавливает движок.
+
+    Тик с ошибкой — ERROR и пауза инструмента, сигнал окна паузы — SUPPRESSED,
+    после паузы сигналы выдаются; очередь разветвления не копится.
+    """
+    now = [T0 + timedelta(seconds=6)]
+    engine, _repos, signal_repo = make_engine(cfg, now)
+    detector = EveryTick()
+    engine._detectors["SBER"] = [detector]
+    add_signal = signal_repo.add_signal
+    failures = [sqlite3.OperationalError("disk I/O error")]
+
+    def flaky(*args: Any) -> None:
+        if failures:
+            raise failures.pop()
+        add_signal(*args)
+
+    signal_repo.add_signal = flaky
+    task = asyncio.create_task(engine.run())
+    try:
+        with caplog.at_level(logging.WARNING):
+            engine.feed("SBER", tick(T0 + timedelta(seconds=5), 1))  # запись падает
+            await drain(engine)
+            engine.feed("SBER", tick(T0 + timedelta(seconds=10), 1))  # в окне паузы
+            await drain(engine)
+            now[0] = T0 + timedelta(minutes=3, seconds=6)
+            engine.feed("SBER", tick(T0 + timedelta(minutes=3, seconds=5), 1))  # после паузы
+            await drain(engine)
+        assert not task.done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert "SIGNAL_ENGINE_ERROR SBER" in caplog.text
+    assert "disk I/O error" in caplog.text
+    assert "SIGNALS_PAUSED SBER: ошибка движка сигналов" in caplog.text
+    assert engine.errors == 1 and detector.resets == 1
+    assert statuses(signal_repo) == [("SUPPRESSED", "signals_paused"), ("PENDING", None)]
+
+
+async def test_engine_restarts_after_loop_failure(
+    cfg: AppConfig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """SPEC-0008 G-8: упавший цикл детекторов перезапускается с ERROR, сигналы на паузе."""
+    monkeypatch.setattr(engine_mod, "RESTART_DELAY_SEC", 0.0)
+    now = [T0 + timedelta(seconds=6)]
+    engine, _repos, signal_repo = make_engine(cfg, now)
+    engine._detectors["SBER"] = [EveryTick()]
+    process = engine.process
+    calls = [0]
+
+    async def broken_once(name: str, t: Tick) -> None:
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("сбой цикла")
+        await process(name, t)
+
+    monkeypatch.setattr(engine, "process", broken_once)
+    task = asyncio.create_task(engine.run())
+    try:
+        with caplog.at_level(logging.WARNING):
+            engine.feed("SBER", tick(T0 + timedelta(seconds=5), 1))  # роняет цикл
+            await drain(engine)
+            now[0] = T0 + timedelta(minutes=3, seconds=6)
+            engine.feed("SBER", tick(T0 + timedelta(minutes=3, seconds=5), 1))
+            await drain(engine)
+        assert not task.done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert "SIGNAL_ENGINE_FAILED" in caplog.text
+    assert "SIGNALS_PAUSED SBER: перезапуск движка сигналов" in caplog.text
+    assert "SIGNALS_PAUSED Si_CONTINUOUS: перезапуск движка сигналов" in caplog.text
+    assert engine.errors == 1
+    assert statuses(signal_repo) == [("PENDING", None)]
+
+
+async def test_background_task_failure_logged(caplog: pytest.LogCaptureFixture) -> None:
+    """SPEC-0008 G-8: фоновая задача amain, упавшая с ошибкой, — ERROR в лог сразу."""
+    from cluster_source.main import log_task_death
+
+    async def engine_loop() -> None:
+        raise RuntimeError("database or disk is full")
+
+    with caplog.at_level(logging.ERROR):
+        task = asyncio.create_task(engine_loop())
+        task.add_done_callback(log_task_death)
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)  # колбэк — следующей итерацией цикла
+    assert "BACKGROUND_TASK_FAILED" in caplog.text and "engine_loop" in caplog.text
+    assert "database or disk is full" in caplog.text
 
 
 # --------------------------------------------------------------------------- #

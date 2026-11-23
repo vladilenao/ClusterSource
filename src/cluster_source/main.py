@@ -685,6 +685,20 @@ async def resolve_contract_storages(
     return contracts_mod.contract_storages(config, futures.values(), first_days, today)
 
 
+def log_task_death(task: asyncio.Task[None]) -> None:
+    """SPEC-0008 G-8: фоновая задача, завершившаяся ошибкой, — ERROR в лог сразу.
+
+    Задачи лежат в списке ``background``, поэтому asyncio не напишет
+    «exception was never retrieved» до остановки процесса.
+    """
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        name = getattr(task.get_coro(), "__qualname__", task.get_name())
+        logger.error("BACKGROUND_TASK_FAILED %s: %r", name, exc, exc_info=exc)
+
+
 async def amain(config: AppConfig) -> int:
     repos: dict[str, MarketDataRepository] = {}
     for instrument in config.instruments:
@@ -888,6 +902,9 @@ async def amain(config: AppConfig) -> int:
             is_blocked=blocked,
         )
         background.append(asyncio.create_task(reconciler.run()))
+
+    for task in background:
+        task.add_done_callback(log_task_death)
 
     try:
         await stop_event.wait()
