@@ -123,6 +123,30 @@ docker exec redis redis-cli XLEN cluster.events
 docker exec redis redis-cli XREVRANGE cluster.events + - COUNT 3
 ```
 
+### 10.4.3. REST API для UI (SPEC-0016)
+
+API только читает данные и по умолчанию выключен. Включение — в
+`config.local.yaml`:
+
+```yaml
+api:
+  enabled: true
+  port: 8103
+```
+
+Ключ — переменная окружения `CLUSTER_SOURCE_API_TOKEN` в окружении запуска
+(как пароль Redis); без неё сервер не стартует (`API_DISABLED`), сбор
+работает. Ключ не печатать и не логировать; то же значение нужно серверу UI.
+Сервер слушает только `127.0.0.1`. Проверка (ключ берётся из окружения, в
+команде его нет):
+
+```bash
+curl -s -H "Authorization: Bearer $CLUSTER_SOURCE_API_TOKEN" http://127.0.0.1:8103/api/v1/instruments | head -c 400
+```
+
+Контракт — `http://127.0.0.1:8103/openapi.yaml` (без ключа) и
+[cluster-source-read.openapi.yaml](contracts/openapi/cluster-source-read.openapi.yaml).
+
 ## 10.5. Формат лога и ключевые сообщения
 
 Формат: `%(asctime)s [%(levelname)s] %(name)s: %(message)s`, уровень INFO,
@@ -188,6 +212,12 @@ docker exec redis redis-cli XREVRANGE cluster.events + - COUNT 3
 | `ISS_DAY_VERIFIED` | INFO | Лента торгового дня полна до среза: по бумагам не больше итогов, недостача ≤ 2% (хвост сессии и сделки вне анонимной ленты), срез не раньше 23:30 МСК (SPEC-0011) | — |
 | `ISS_DAY_INCOMPLETE` | ERROR | Лента больше итогов, недостача > 2% или лента обрывается раньше 23:30 МСК | Разобрать по `iss_day_status.detail`; проверить, что процесс работал вечером |
 | `ISS: ошибка запроса … повтор` | WARNING | Сеть или ISS | Самовосстановление |
+| `API_LISTEN 127.0.0.1:8103` | INFO | API только для чтения запущен (SPEC-0016) | — |
+| `API_DISABLED: нет ключа в окружении` | WARNING | `api.enabled`, но нет `CLUSTER_SOURCE_API_TOKEN` | Задать переменную в окружении запуска и перезапустить |
+| `API_FAILED: …` | ERROR | Сервер API не запустился (порт занят); сбор работает | Освободить порт или сменить `api.port` |
+| `API_SLOW GET /api/v1/… N с` | INFO | Запрос API дольше 1 с | Часто — сузить окна запросов UI |
+| `API_BUSY` | WARNING | Запрос ждал слота чтения дольше 10 с → `503` | UI повторяет через `Retry-After` |
+| `API_ERROR GET /api/v1/…` | ERROR | Ошибка обработчика → `500` (трассировка — в логе) | Разобрать трассировку |
 | `Ошибка автозагрузки` / `Ошибка сверки архиватора` | ERROR | Этап обслуживания завершился исключением | Разобрать трассировку; стриминг продолжит работу |
 
 ## 10.6. Перекачка дня вручную

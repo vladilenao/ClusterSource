@@ -132,6 +132,15 @@
         "retention_days": {"type": "integer", "minimum": 1, "default": 180, "description": "Сколько файлов прошедших дней хранить."}
       }
     },
+    "api": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "REST API только для чтения для UI, SPEC-0016: только 127.0.0.1, ключ — переменная окружения CLUSTER_SOURCE_API_TOKEN (без неё сервер не стартует).",
+      "properties": {
+        "enabled": {"type": "boolean", "default": false, "description": "Запускать сервер API в процессе сбора."},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535, "default": 8103, "description": "Порт на 127.0.0.1."}
+      }
+    },
     "keep_awake": {
       "type": "boolean",
       "default": true,

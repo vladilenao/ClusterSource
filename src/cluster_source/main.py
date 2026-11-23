@@ -25,6 +25,7 @@ from typing import Any
 
 import aiohttp
 
+from cluster_source import api as api_mod
 from cluster_source import archiver as archiver_mod
 from cluster_source import autoload
 from cluster_source import contracts as contracts_mod
@@ -45,7 +46,7 @@ from cluster_source.logsetup import setup_logging
 from cluster_source.quality import REASON_BACKLOG, REASON_WRITE_FAILURE
 from cluster_source.reconcile import Reconciler
 from cluster_source.schedule import Regimes
-from cluster_source.signals.engine import SignalEngine
+from cluster_source.signals.engine import DETECTORS_SIGNALS_DISABLED, SignalEngine
 from cluster_source.signals.publisher import EventPublisher
 from cluster_source.stream_hub import (
     MAX_SUBSCRIPTIONS_PER_STREAM,
@@ -804,6 +805,15 @@ async def amain(config: AppConfig) -> int:
     collector_tasks = [asyncio.create_task(c.run()) for c in collectors]
     hub_task = asyncio.create_task(hub.run())
 
+    # SPEC-0016: API только для чтения — после коллекторов и хаба (сбор не ждёт);
+    # без ключа или при ошибке старта — None, сбор продолжается (G-2, G-5).
+    api_server = await api_mod.start_api(
+        config,
+        {i.storage_name: repos[i.storage_name] for i in config.instruments},
+        SignalRepository(config.storage_root),
+        engine.detector_status if engine is not None else (lambda _n: DETECTORS_SIGNALS_DISABLED),
+    )
+
     background_refresh: list[asyncio.Task[None]] = []
 
     def start_background_refresh() -> None:
@@ -823,6 +833,8 @@ async def amain(config: AppConfig) -> int:
             if engine is not None:  # SPEC-0008: нормы по новым FINAL-дням и сводка за сутки
                 await engine.refresh_norms()
                 await engine.log_daily_stats(datetime.now(UTC).date() - timedelta(days=1))
+            if api_server is not None:  # SPEC-0016: окно норм сдвинулось
+                api_server.invalidate_baseline()
         # SPEC-0014: окна хранилищ контрактов сдвигаются (экспирация, новый контракт).
         try:
             storages = await resolve_contract_storages(
@@ -881,6 +893,8 @@ async def amain(config: AppConfig) -> int:
         await stop_event.wait()
     finally:
         logger.info("Запрошено корректное завершение; сбрасываем накопленные тики в SQLite")
+        if api_server is not None:  # SPEC-0016: сначала перестаём принимать запросы
+            await api_server.stop()
         await hub.shutdown()
         # Сначала останавливаем стрим, затем коллекторы дописывают свои очереди.
         for task in [*background, *background_refresh]:

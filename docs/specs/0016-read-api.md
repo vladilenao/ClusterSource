@@ -1,6 +1,6 @@
 # SPEC-0016: REST API только для чтения
 
-**Статус:** Черновик · **Обновлено:** 2026-11-23 · **Зависит от:** SPEC-0001, 0004, 0005, 0006, 0008, 0014
+**Статус:** В работе · согласовано 2026-11-23 · **Обновлено:** 2026-11-23 · **Зависит от:** SPEC-0001, 0004, 0005, 0006, 0008, 0014
 
 ## Зачем
 
@@ -90,7 +90,9 @@ ClusterSource на `127.0.0.1`.
 
 - **G-1. Только чтение.** API НЕ ДОЛЖЕН изменять хранилища: обработчики
   вызывают только функции `reader` и читающие методы репозиториев, без
-  сырого SQL (инвариант A1). Методы, кроме `GET`/`HEAD`, — `405`.
+  сырого SQL (инвариант A1). Методы, кроме `GET`/`HEAD`, — `405`. Базу
+  инструмента или сигналов, которой ещё нет, API НЕ ДОЛЖЕН создавать —
+  отвечает пустыми данными и `UNKNOWN`.
 - **G-2. Сбор важнее API.** Блокирующие чтения ДОЛЖНЫ выполняться в
   `asyncio.to_thread`, не в цикле событий. Тяжёлые чтения (свечи, footprint)
   — не больше одного одновременно, остальные запросы — не больше двух;
@@ -186,11 +188,12 @@ ClusterSource на `127.0.0.1`.
   `reason` — `nearest` / `last_day` / `volume` (SPEC-0014).
 - `data_state.state` — `OK` / `DEGRADED` / `UNKNOWN` (до первого перехода).
 - `detectors.reason`: `signals_disabled` (`signals.enabled: false`),
+  `norms_pending` (нормы ещё не считались — до стартового обслуживания),
   `baseline_short` (в окне меньше `baseline_min_days`, SPEC-0008 G-6),
   `norms_failed` (ошибка расчёта норм), `null` — включены.
-- `baseline` меняется только после ночного обслуживания: блок СЛЕДУЕТ
-  кэшировать до следующего пересчёта норм (тогда ответ — ~0,1 с на 56
-  инструментов вместо 0,43 с).
+- `baseline` меняется только после ночного обслуживания: блок кэшируется
+  до следующего пересчёта норм (`ApiServer.invalidate_baseline` в `nightly`);
+  живой замер — 0,41 с первый ответ, 0,17 с следующие (56 инструментов).
 
 ### `GET /api/v1/events` (этап A)
 
@@ -342,7 +345,9 @@ ClusterSource на `127.0.0.1`.
   (`FINAL`, `ARCHIVE_CONSISTENT`, `MISMATCH`, `UNVERIFIABLE`, `null` —
   ещё не проверен).
 - Реализация: `reader.load_ticks` (выбор источника, вынесенный из
-  `get_cluster_data` без изменения поведения) + новый `reader.get_candles`.
+  `get_cluster_data` без изменения результата) + `reader.get_candles`.
+- `quality.days[].verdict` — вердикт календарного дня; дни выходных входят в
+  торговый день понедельника и своего вердикта не имеют (`null`).
 
 ### `GET /api/v1/footprint` (этап B)
 
@@ -369,8 +374,9 @@ Footprint одного бара `[from, from + minutes)` — обёртка на
 ```
 
 - Бар считается целиком за окно, а не по сетке `pd.Grouper` (при `from` не
-  кратном `minutes` `Grouper` разрезал бы бар на два): `get_cluster_data`
-  с `timeframe="1min"` и сумма по цене.
+  кратном `minutes` `Grouper` разрезал бы бар на два): `reader.get_footprint`
+  — те же тики (`load_ticks`) и округление, что у `get_cluster_data`, сумма
+  по цене за всё окно.
 - `unknown_volume` — сделки без стороны (аукционы): в объёме есть, в
   дельте и уровнях покупок/продаж — нет (SPEC-0008 «Фильтры»).
 
@@ -445,11 +451,16 @@ Footprint одного бара `[from, from + minutes)` — обёртка на
 - Ключ — переменная окружения (открытый вопрос: имя и где хранить).
 - Новые методы чтения (только `SELECT`, в `database.py`):
   `SignalRepository.query_signals`, `MarketDataRepository.quality_events_between`.
-- Новые функции `reader.py`: `load_ticks`, `get_candles`, `query_signals`,
-  `get_quality_intervals`; `get_cluster_data` читает SQLite только за дни
-  без Parquet.
-- Модуль `src/cluster_source/api.py`: `make_app(config, repos, signal_repo,
-  detector_status)` — зависимости через параметры (DI), без SDK.
+- Новые функции `reader.py`: `load_ticks`, `get_candles`, `get_footprint`,
+  `query_signals`, `count_signals`, `get_quality_intervals`,
+  `get_marked_runs`, `get_verdict_runs`, `get_window_quality`;
+  `get_cluster_data` читает SQLite только за дни без Parquet.
+- Новые читающие методы репозиториев: `SignalRepository.query_signals`,
+  `count_signals`, `exists`; `MarketDataRepository.quality_events_between`,
+  `exists`.
+- Модуль `src/cluster_source/api.py`: `ReadApi(config, repos, signal_repo,
+  detector_status, token)` и `start_api` — зависимости через параметры (DI),
+  без SDK.
 - `amain`: после старта коллекторов и хаба — `web.AppRunner` +
   `web.TCPSite("127.0.0.1", port)`; при остановке сервер закрывается первым
   (`runner.cleanup()`), затем хаб и коллекторы. Ошибка старта (порт занят) —
@@ -475,18 +486,18 @@ Footprint одного бара `[from, from + minutes)` — обёртка на
 
 | № | Критерий | Тест |
 |---|----------|------|
-| A-1 | Без ключа / с неверным — `401`, с чужим `Host` — `421`; ключ не попадает в лог и ответы (G-5) | `test_api_requires_token`, `test_api_rejects_foreign_host`, `test_api_never_logs_token` |
-| A-2 | Без ключа в окружении сервер не стартует, сбор идёт; занятый порт — `API_FAILED` (G-5, G-2) | `test_api_disabled_without_token`, `test_api_port_busy_keeps_collecting` |
-| A-3 | Только `GET`/`HEAD`; хранилища после всех запросов без изменений (G-1) | `test_api_read_only` |
-| A-4 | `/instruments`: контракт, состояние, окно норм, состояние детекторов | `test_api_instruments` |
+| A-1 | Без ключа / с неверным — `401`, с чужим `Host` — `421`; ключ не попадает в лог и ответы, в том числе при `500` (G-5) | `test_api_requires_token`, `test_api_rejects_foreign_host`, `test_api_never_logs_token` |
+| A-2 | Без ключа в окружении сервер не стартует; занятый порт — `API_FAILED` без исключения; слушает только `127.0.0.1` (G-5, G-2) | `test_api_disabled_without_token`, `test_api_port_busy_keeps_collecting` |
+| A-3 | Только `GET`/`HEAD`; хранилища после всех запросов без изменений; отсутствующие базы не создаются (G-1) | `test_api_read_only` |
+| A-4 | `/instruments`: контракт, состояние, окно норм (кэш до ночного пересчёта), состояние детекторов | `test_api_instruments`, `test_engine_detector_status` |
 | A-5 | `/events`: фильтры, статусы и причины как в `signals`, `counts`, курсор без пропусков и дублей (G-4) | `test_api_events_filters`, `test_api_events_pagination` |
 | A-6 | `/quality`: интервалы с состоянием на начало окна, склейка минут, отрезки `GAP`/`REPAIRED` | `test_api_quality_intervals` |
-| A-7 | `/candles`: OHLC и объёмы по тикам, Parquet важнее SQLite, `contracts` по дням ролла, блок качества (G-3, G-6) | `test_get_candles`, `test_api_candles_quality` |
+| A-7 | `/candles`: OHLC и объёмы по тикам, Parquet важнее SQLite, `contracts` по дням ролла, блок качества (G-3, G-6) | `tests/test_api.py::test_get_candles`, `test_api_candles_quality` |
 | A-8 | `/footprint`: бар целиком при `from` не по сетке; объём свечи = уровни + `unknown_volume` (G-6) | `test_api_footprint_matches_candle` |
-| A-9 | Окно больше лимита — `400 WINDOW_TOO_LARGE`; занятый слот дольше 10 с — `503 BUSY` (G-2) | `test_api_window_limits`, `test_api_busy` |
-| A-10 | Чтение — в потоке: цикл событий свободен во время тяжёлого чтения (G-2) | `test_api_reads_off_loop` |
-| A-11 | `get_cluster_data` не читает SQLite за дни с Parquet, результат прежний | `test_cluster_data_skips_hot_for_parquet_days` |
-| A-12 | Ответы соответствуют OpenAPI-контракту | `test_api_matches_openapi` |
+| A-9 | Окно больше лимита — `400 WINDOW_TOO_LARGE`; занятый слот дольше срока — `503 BUSY` (G-2) | `test_api_window_limits`, `test_api_busy` |
+| A-10 | Чтение — в потоке: цикл событий свободен во время тяжёлого чтения; `API_SLOW` (G-2) | `test_api_reads_off_loop` |
+| A-11 | `get_cluster_data` не читает SQLite за дни с Parquet, результат прежний | `tests/test_reader.py::test_cluster_data_skips_hot_for_parquet_days` |
+| A-12 | Ответы соответствуют OpenAPI-контракту (`payload` — по схемам AsyncAPI) | `check()` в каждом тесте `tests/test_api.py` |
 
 ## Затронутые документы
 
@@ -500,43 +511,62 @@ Footprint одного бара `[from, from + minutes)` — обёртка на
 
 ## Открытые вопросы
 
-- [ ] **Порт.** Предлагаю `8103`: `8100` — эмулятор, `8101` — робот, `8102`
+- [x] **Порт.** Предлагаю `8103`: `8100` — эмулятор, `8101` — робот, `8102`
   сейчас занят другим процессом Python.
-- [ ] **Ключ.** Предлагаю переменную `CLUSTER_SOURCE_API_TOKEN` (как
+- [x] **Ключ.** Предлагаю переменную `CLUSTER_SOURCE_API_TOKEN` (как
   `CLUSTER_SOURCE_REDIS_PASSWORD`). У ClusterSource нет `.env`: либо задавать
   в окружении запуска, как пароль Redis, либо научить процесс читать `.env`
   (в `.gitignore`). Ключ не логируется и не печатается, в тестах — только
   фиктивный. Серверу UI нужна своя переменная с тем же значением (этап 2).
-- [ ] **Только `127.0.0.1`** без настройки адреса и с проверкой `Host`, как у
+- [x] **Только `127.0.0.1`** без настройки адреса и с проверкой `Host`, как у
   робота, — подтвердить.
-- [ ] **Формат.** `application/hal+json` + `_links` (как
+- [x] **Формат.** `application/hal+json` + `_links` (как
   `/api/v1/clusters/report` робота), ошибки — `application/problem+json` с
   `code` (как основной API робота; экспортные маршруты робота отдают
   `{code, message}`). Предлагаю problem+json.
-- [ ] **Контракт** `docs/contracts/openapi/cluster-source-read.openapi.yaml`;
+- [x] **Контракт** `docs/contracts/openapi/cluster-source-read.openapi.yaml`;
   отдавать ли его по `GET /openapi.yaml` без ключа (робот так делает, секретов
   в нём нет).
-- [ ] **Где работает сервер.** Предлагаю внутри `amain` на `aiohttp.web`
+- [x] **Где работает сервер.** Предлагаю внутри `amain` на `aiohttp.web`
   (уже в зависимостях), чтения через `asyncio.to_thread`, один тяжёлый слот.
   Замер: пауза цикла событий до 0,2 с, детекторы деградации этого не
   замечают. Альтернатива — отдельный процесс `cluster-source-api`: нулевой
   риск для сбора и отдельный перезапуск, но второй процесс в эксплуатации и
   нет состояния детекторов из памяти движка (только оценка по окну норм).
-- [ ] **Ключ инструмента** — `instrument` = ключ хранения (`Si_CONTINUOUS`),
+- [x] **Ключ инструмента** — `instrument` = ключ хранения (`Si_CONTINUOUS`),
   `secid` — только фильтр событий. В задаче UI фигурирует `secid`; для
   непрерывного фьючерса он меняется при ролле.
-- [ ] **Лимиты окна** — таблица «Ограничения окна»; в первую очередь `1m` —
+- [x] **Лимиты окна** — таблица «Ограничения окна»; в первую очередь `1m` —
   2 дня и `15m`/`1h` — 31 день.
-- [ ] **Полоска здоровья**: кроме `DEGRADED` показывать вердикты сверки
+- [x] **Полоска здоровья**: кроме `DEGRADED` показывать вердикты сверки
   (`GAP`, `REPAIRED`, `verified_until`) — предлагаю да, иначе
   `PROVISIONAL` и `VERIFIED` выглядят одинаково.
-- [ ] **Окно событий** — по `window_to`, как `reader.get_signals` (есть
+- [x] **Окно событий** — по `window_to`, как `reader.get_signals` (есть
   индекс); альтернатива — по `emitted_at`.
-- [ ] **Правило «no raw SQL in business logic»**: обработчики вызывают
+- [x] **Правило «no raw SQL in business logic»**: обработчики вызывают
   только `reader` и читающие методы репозиториев; два новых метода
   репозиториев выше — подтвердить.
 
 ## Журнал решений
 
+- **2026-11-23** — Реализовано: `api.py`, функции `reader`, читающие методы
+  репозиториев, `SignalEngine.detector_status`, запуск в `amain`, контракт
+  OpenAPI; 18 тестов приёмки. Живая проверка на данных прода (только чтение,
+  фиктивный ключ, 56 инструментов): `/instruments` 0,41 / 0,17 с (кэш окна
+  норм), `/quality` за сутки 0,52 с, `/candles` CR 1m за сутки (сегодня в
+  SQLite) 1,3 с, SBER 5m за 7 дней 0,5 с, Si 1h за 31 день 3,3 с,
+  `/footprint` SBER 5 мин 0,06 с, CR 240 мин 0,6 с. Ответ свечей — до
+  255 КБ. По ходу замечено: в проде с 20.11 12:08 МСК нет ни одного сигнала,
+  в логе только `SIGNALS_PAUSED` (очередь детекторов переполнена) — к API не
+  относится, разбирается отдельно. Статус «Готово» — после включения в проде.
+- **2026-11-23** — Согласовано владельцем продукта без правок: открытые вопросы
+  закрыты предложенными вариантами — порт `8103`; ключ — переменная окружения
+  `CLUSTER_SOURCE_API_TOKEN` в окружении запуска, как пароль Redis (`.env`
+  процесс не читает); только `127.0.0.1` с проверкой `Host`;
+  `application/hal+json` + `application/problem+json` с `code`; контракт
+  отдаётся по `GET /openapi.yaml` без ключа; сервер внутри `amain` на
+  `aiohttp.web`; ключ инструмента — ключ хранения, `secid` — фильтр событий;
+  лимиты окна — по таблице; полоска здоровья показывает и вердикты сверки;
+  окно событий — по `window_to`; два новых читающих метода репозиториев.
 - **2026-11-23** — Черновик. MVP A + B выбран владельцем 2026-11-23; вердикт
   clusters-v1 остаётся в роботе. Замеры чтения — в «Зачем».

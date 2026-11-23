@@ -51,6 +51,9 @@ flowchart TB
     PUB["signals/publisher.py<br/>EventPublisher"] --> SIGREPO
     PUB -->|"XADD cluster.events"| REDIS[("Redis робота")]
     BOT -->|"Consumer Group"| REDIS
+    API["api.py<br/>ReadApi (aiohttp, 127.0.0.1)"] -->|"to_thread, только чтение"| READ
+    API --> SIGREPO
+    UI["Сервер UI робота<br/>/clusters/*"] -->|"Bearer, GET"| API
 ```
 
 ## 2.2. Модули
@@ -106,6 +109,11 @@ SDK импортируется **только** в `main.py` (флаг `_has_sdk
   `asyncio.to_thread`; каждое обращение открывает собственное подключение
   (`MarketDataRepository.session()`), поэтому подключения не разделяются
   между потоками.
+- API только для чтения ([SPEC-0016](specs/0016-read-api.md)): сервер
+  `aiohttp.web` в том же цикле событий; каждое чтение — `asyncio.to_thread`,
+  тяжёлые (свечи, footprint) — по одному, остальные — не больше двух, слот
+  ждут ≤ 10 с (`503 BUSY`). Замер: пауза цикла событий во время чтения
+  горячего дня — до 0,2 с.
 - Догрузка: до 4 одновременных задач (`MAX_BACKFILL_CONCURRENCY`) и
   глобальный ограничитель темпа запросов к архиву (`_RateGate`,
   интервал `60/28 ≈ 2,14 с`).
@@ -130,6 +138,7 @@ sequenceDiagram
     A->>R: создать репозиторий на каждый storage_name
     A->>C: create_task(run()) для каждого инструмента — консьюмеры
     A->>A: create_task(StreamHub.run) — одно соединение, подписка на все FIGI
+    A->>A: start_api — API только для чтения на 127.0.0.1 (если api.enabled и есть ключ, SPEC-0016)
     rect rgba(127,127,127,0.1)
     Note over A,AR: startup_maintenance — в фоне, стрим уже открыт (SPEC-0011 G-5); ночью — то же по расписанию
     A->>BF: run_backfill (без текущего дня при старте; SDK-клиент открывается вокруг вызова)
@@ -141,7 +150,7 @@ sequenceDiagram
     A->>A: create_task(run_dealer_cleanup) — однократная чистка от дилерских сделок (SPEC-0002)
     A->>A: ждать stop_event (SIGINT / SIGTERM)
     OS-->>A: SIGINT / SIGTERM
-    A->>A: остановить хаб, отменить планировщик, чистку и сборщик ISS
+    A->>A: остановить API, хаб, отменить планировщик, чистку и сборщик ISS
     A->>C: task.cancel() + gather
     C->>C: teardown стрима, консьюмер дописывает очередь (≤ 30 с)
     A->>C: shutdown()
@@ -171,6 +180,7 @@ sequenceDiagram
 | A16 | Деградация видна в данных | Детекторы помечают минуты `DEGRADED` не реже раза в 5 с; отметки и переходы пишет консьюмер (A2); тишина вне `NORMAL_TRADING` не деградация ([SPEC-0004](specs/0004-degradation-detectors.md)) | `quality.py`, `stream_hub.py`, `collector.py` |
 | A15 | Одно стрим-соединение на процесс | Все подписки на сделки — в соединении `StreamHub` (≤ 300 подписок); FIGI разрешаются только при старте и ролловере ([SPEC-0009](specs/0009-single-market-data-stream.md)) | `stream_hub.py`, `main.py` |
 | A13 | Перекачка дня не пересекается с архивацией | Обслуживание держит `maintenance_lock` весь прогон, фоновая чистка — на каждый день; один `archive_gate()` на процесс | `main.py`, `autoload.py` |
+| A18 | API только читает и не мешает сбору | Только `GET`/`HEAD` через `reader` и читающие методы репозиториев; базы не создаёт; чтения в потоке под слотами; сервер стартует после стрима, его ошибка сбор не останавливает ([SPEC-0016](specs/0016-read-api.md)) | `api.py`, `main.py` |
 | A10 | TLS-проверка всегда включена | `_ssl_context()` — `truststore`, фолбэк `certifi`; без `_create_unverified_context` | `autoload.py` |
 
 ## 2.7. Обработка ошибок

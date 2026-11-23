@@ -81,11 +81,11 @@ df = get_cluster_data(
 ```mermaid
 flowchart TD
     A([get_cluster_data]) --> TS["tick_size: инструмент из config<br/>с storage_name == ticker, иначе repo.instrument"]
-    TS --> PQ["repo.read_parquet(start, end)<br/>файлы дней, пересекающих интервал;<br/>строки start ≤ ts < end"]
-    TS --> SQ["repo.read_ticks(start, end, ticker)<br/>SQLite: ticker = ? AND start ≤ ts < end"]
-    SQ --> EX["исключить строки дней,<br/>у которых есть Parquet-файл"]
+    TS --> LT["load_ticks"]
+    LT --> PQ["repo.read_parquet(start, end)<br/>файлы дней, пересекающих интервал;<br/>строки start ≤ ts < end"]
+    LT --> SQ["repo.read_ticks по отрезкам дней без Parquet<br/>SQLite: ticker = ? AND start ≤ ts < end"]
     PQ --> U[concat]
-    EX --> U
+    SQ --> U
     U --> E{"строк нет?"}
     E -->|да| EMPTY(["пустой DataFrame с колонками результата"])
     E -->|нет| RND["price = round(price / tick_size) · tick_size"]
@@ -98,7 +98,7 @@ flowchart TD
 |-----|---------|-------------|
 | Фильтр Parquet | Файлы дней от `midnight(start)` до `end`; строки по точному интервалу `[start, end)` | |
 | Фильтр SQLite | По `ticker` и точному интервалу `[start, end)` | |
-| Выбор источника по дню | Если у дня есть Parquet-файл, берётся Parquet, строки SQLite этого дня отбрасываются | Parquet — архивная копия SQLite или перекачанный официальный архив; сделки не учитываются дважды, а реальные одинаковые сделки не схлопываются (дедупликации нет) |
+| Выбор источника по дню | Если у дня есть Parquet-файл, берётся Parquet, SQLite за этот день не читается (`reader.load_ticks`; до SPEC-0016 строки читались и отбрасывались — горячий день стоил 2–3 с вместо 0,1 с) | Parquet — архивная копия SQLite или перекачанный официальный архив; сделки не учитываются дважды, а реальные одинаковые сделки не схлопываются (дедупликации нет) |
 | Округление | Половина шага — банковское округление (`Series.round`) | `tick_size` из конфигурации |
 
 ## 8.3.1. Качество данных ([SPEC-0004](specs/0004-degradation-detectors.md))
@@ -173,6 +173,19 @@ Redis Stream `cluster.events`, а функции ниже — для анали�
 `dealer_leak` — см. [5.8](05-realtime-collection.md#58-детекторы-деградации-spec-0004).
 Отметки появляются в базе при записи консьюмера, то есть с задержкой не
 больше `flush_interval_sec`.
+
+## 8.3.2. Свечи и footprint бара ([SPEC-0016](specs/0016-read-api.md))
+
+Для UI (через REST API, [SPEC-0016](specs/0016-read-api.md)) — на тех же тиках
+`load_ticks` и том же округлении цены:
+
+| Функция | Результат |
+|---------|-----------|
+| `get_candles(config, repo, ticker, start, end, timeframe)` | `timeframe` ∈ `1m`, `5m`, `15m`, `1h` (границы — UTC). Колонки `timestamp`, `open`, `high`, `low`, `close`, `volume`, `buy_volume`, `sell_volume`, `unknown_volume` (сделки без стороны — аукционы), `delta`, `trades`; бары без сделок не возвращаются |
+| `get_footprint(config, repo, ticker, start, end)` | Уровни одного бара `[start, end)` целиком (`price`, `buy_volume`, `sell_volume`, `delta` — как `get_cluster_data`, но без сетки `pd.Grouper`) и итоги `volume`, `buy_volume`, `sell_volume`, `unknown_volume`, `delta`, `poc`, `high`, `low`. Объём свечи того же окна = Σ уровней + `unknown_volume` |
+| `get_window_quality(repo, start, end, days)` | Качество окна: источник и вердикт SPEC-0006 по дням, отрезки `DEGRADED` (`get_marked_runs`), `GAP` / `REPAIRED` и `verified_until` (`get_verdict_runs`) |
+| `get_quality_intervals(repo, start, end)` | Интервалы состояния `DEGRADED` из журнала `quality_events` (состояние на начало окна — по последнему переходу до него; `to = None` — активно) |
+| `query_signals` / `count_signals` | Сигналы окна по фильтрам страницей по ключу (`window_to`, `signal_id`), новые сверху, и счётчики по статусу и причине |
 
 ## 8.4. Конкурентный доступ
 

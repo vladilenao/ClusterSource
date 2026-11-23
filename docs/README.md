@@ -35,7 +35,8 @@ Parquet («холодное», история). Данные потребляе�
 docs/contracts/
 ├── openapi/
 │   ├── t-invest-rest.openapi.yaml          # OpenAPI 3.1: history-trades + REST-фолбэки
-│   └── moex-iss.openapi.yaml               # OpenAPI 3.1: лента сделок и дневные итоги Мосбиржи (ISS)
+│   ├── moex-iss.openapi.yaml               # OpenAPI 3.1: лента сделок и дневные итоги Мосбиржи (ISS)
+│   └── cluster-source-read.openapi.yaml    # OpenAPI 3.1: REST API только для чтения для UI (SPEC-0016)
 ├── asyncapi/
 │   └── t-invest-market-data-stream.asyncapi.yaml  # AsyncAPI 3.0: gRPC MarketDataStream (сделки)
 └── schemas/                                # JSON Schema 2020-12

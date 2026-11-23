@@ -1,0 +1,590 @@
+openapi: 3.1.0
+info:
+  title: ClusterSource — REST API только для чтения
+  version: "1.0.0"
+  description: |
+    Локальный API для раздела «Кластеры» UI (SPEC-0016). Только `GET`/`HEAD`,
+    только `127.0.0.1`, ключ — `Authorization: Bearer` (переменная окружения
+    процесса `CLUSTER_SOURCE_API_TOKEN`). Браузер к API не ходит: запросы
+    проксирует сервер UI и сам ставит ключ.
+
+    * Время — UTC, ISO 8601 с `Z`; окно — `[from, to)`.
+    * `instrument` — ключ хранения ClusterSource (`SBER`, `Si_CONTINUOUS`), как
+      поле `ticker` в `cluster.events`; `secid` — тикер биржи (у непрерывного
+      фьючерса меняется при ролле).
+    * Ответы — `application/hal+json`: поля ресурса и `_links`; клиент берёт
+      адреса соседних страниц и связанных ресурсов из `_links`.
+    * Ошибки — `application/problem+json` (RFC 9457) с полем `code`.
+    * Свечи и footprint несут качество своего окна (SPEC-0016 G-3).
+servers:
+  - url: http://127.0.0.1:8103
+security:
+  - ApiToken: []
+tags:
+  - name: Лента и качество
+    description: Этап A — инструменты, события сигналов, качество данных.
+  - name: График
+    description: Этап B — свечи и footprint по тикам хранилища.
+  - name: Служебное
+paths:
+  /api/v1:
+    get:
+      tags: [Служебное]
+      summary: Корень API со ссылками
+      operationId: getRoot
+      responses:
+        "200":
+          description: Версия и ссылки.
+          content:
+            application/hal+json:
+              schema: {$ref: "#/components/schemas/Root"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "421": {$ref: "#/components/responses/BadHost"}
+  /openapi.yaml:
+    get:
+      tags: [Служебное]
+      summary: Этот контракт
+      operationId: getOpenApi
+      security: []
+      responses:
+        "200":
+          description: Действующая спецификация.
+          content:
+            application/yaml:
+              schema: {type: string}
+  /api/v1/instruments:
+    get:
+      tags: [Лента и качество]
+      summary: Инструменты конфигурации с состоянием данных и детекторов
+      description: >-
+        Только инструменты config.yaml (без хранилищ контрактов SPEC-0014): активный
+        контракт на сегодня, текущее состояние данных (SPEC-0004), окно норм
+        (SPEC-0006/0008), включены ли детекторы сигналов.
+      operationId: getInstruments
+      responses:
+        "200":
+          description: Инструменты.
+          content:
+            application/hal+json:
+              schema: {$ref: "#/components/schemas/InstrumentList"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "421": {$ref: "#/components/responses/BadHost"}
+        "503": {$ref: "#/components/responses/Busy"}
+  /api/v1/events:
+    get:
+      tags: [Лента и качество]
+      summary: Сигналы с итогом проверки, новые сверху
+      description: >-
+        Сигналы из `_signals.sqlite3` с концом окна (`window_to`) в `[from, to)`.
+        Статус, `outcome` и `reason` — как в хранилище; поля сигнала — из сохранённого
+        события `cluster.events` без изменений (SPEC-0016 G-4). `SUPPRESSED` роботу не
+        публиковались. Страницы — по `_links.next`.
+      operationId: getEvents
+      parameters:
+        - {$ref: "#/components/parameters/From"}
+        - {$ref: "#/components/parameters/To"}
+        - name: instrument
+          in: query
+          description: Ключ хранения; повторяемый или через запятую.
+          schema: {type: array, items: {type: string}}
+          style: form
+          explode: true
+        - name: secid
+          in: query
+          description: Тикер биржи события (например, один контракт); повторяемый.
+          schema: {type: array, items: {type: string}}
+        - name: type
+          in: query
+          schema:
+            type: array
+            items: {type: string, enum: [large_aggressor, volume_spike, stacked_imbalance, absorption]}
+        - name: status
+          in: query
+          schema:
+            type: array
+            items: {type: string, enum: [pending, confirmed, revoked, suppressed]}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 1000, default: 200}
+        - name: cursor
+          in: query
+          description: Непрозрачный курсор из `_links.next`.
+          schema: {type: string}
+      responses:
+        "200":
+          description: Страница событий и счётчики по всему окну.
+          content:
+            application/hal+json:
+              schema: {$ref: "#/components/schemas/EventList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/UnknownInstrument"}
+        "421": {$ref: "#/components/responses/BadHost"}
+        "503": {$ref: "#/components/responses/Busy"}
+  /api/v1/quality:
+    get:
+      tags: [Лента и качество]
+      summary: Интервалы деградации и вердикты сверки для полоски здоровья
+      description: >-
+        По умолчанию — с начала суток МСК до сейчас; окно не больше 7 дней. Цвет минуты
+        для UI: DEGRADED (есть в `marked`) → GAP → REPAIRED → VERIFIED (до
+        `verified_until`) → PROVISIONAL.
+      operationId: getQuality
+      parameters:
+        - {$ref: "#/components/parameters/From"}
+        - {$ref: "#/components/parameters/To"}
+        - name: instrument
+          in: query
+          description: Ключ хранения; повторяемый. По умолчанию — все инструменты.
+          schema: {type: array, items: {type: string}}
+      responses:
+        "200":
+          description: Качество по инструментам.
+          content:
+            application/hal+json:
+              schema: {$ref: "#/components/schemas/QualityList"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/UnknownInstrument"}
+        "421": {$ref: "#/components/responses/BadHost"}
+        "503": {$ref: "#/components/responses/Busy"}
+  /api/v1/candles:
+    get:
+      tags: [График]
+      summary: Свечи по тикам хранилища
+      description: >-
+        Те же тики, что у footprint и робота: Parquet дня важнее SQLite, строки не
+        схлопываются (SPEC-0016 G-6). Границы баров — UTC. Объём — в лотах. Бары без
+        сделок не возвращаются. Лимит окна: 1m — 2 дня, 5m — 7 дней, 15m и 1h — 31 день;
+        по умолчанию — последние сутки.
+      operationId: getCandles
+      parameters:
+        - {$ref: "#/components/parameters/Instrument"}
+        - name: tf
+          in: query
+          schema: {type: string, enum: ["1m", "5m", "15m", "1h"], default: "5m"}
+        - {$ref: "#/components/parameters/From"}
+        - {$ref: "#/components/parameters/To"}
+      responses:
+        "200":
+          description: Свечи и качество окна.
+          content:
+            application/hal+json:
+              schema: {$ref: "#/components/schemas/Candles"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/UnknownInstrument"}
+        "421": {$ref: "#/components/responses/BadHost"}
+        "503": {$ref: "#/components/responses/Busy"}
+  /api/v1/footprint:
+    get:
+      tags: [График]
+      summary: Footprint одного бара
+      description: >-
+        Бар `[from, from + minutes)` целиком: уровни цены с объёмом покупок и продаж.
+        Объём свечи того же окна = Σ(buy_volume + sell_volume) уровней + `unknown_volume`.
+      operationId: getFootprint
+      parameters:
+        - {$ref: "#/components/parameters/Instrument"}
+        - name: from
+          in: query
+          required: true
+          description: Начало бара, кратно минуте.
+          schema: {type: string, format: date-time}
+        - name: minutes
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 240, default: 5}
+      responses:
+        "200":
+          description: Уровни, итоги и качество бара.
+          content:
+            application/hal+json:
+              schema: {$ref: "#/components/schemas/Footprint"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/UnknownInstrument"}
+        "421": {$ref: "#/components/responses/BadHost"}
+        "503": {$ref: "#/components/responses/Busy"}
+
+components:
+  securitySchemes:
+    ApiToken:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: "`CLUSTER_SOURCE_API_TOKEN` процесса ClusterSource."
+
+  parameters:
+    Instrument:
+      name: instrument
+      in: query
+      required: true
+      description: Ключ хранения (`SBER`, `Si_CONTINUOUS`).
+      schema: {type: string}
+    From:
+      name: from
+      in: query
+      description: Начало окна, UTC ISO 8601.
+      schema: {type: string, format: date-time}
+    To:
+      name: to
+      in: query
+      description: Конец окна (не включительно); по умолчанию — сейчас.
+      schema: {type: string, format: date-time}
+
+  responses:
+    BadRequest:
+      description: "`BAD_PARAMS` — параметр не разобран; `WINDOW_TOO_LARGE` — окно больше лимита (лимит в `detail`)."
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    Unauthorized:
+      description: "`UNAUTHORIZED` — нет ключа или ключ неверный."
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    UnknownInstrument:
+      description: "`UNKNOWN_INSTRUMENT` — инструмента нет в конфигурации."
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    BadHost:
+      description: "`BAD_HOST` — заголовок Host не loopback (защита от DNS rebinding)."
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    Busy:
+      description: "`BUSY` — чтение ждало слота дольше 10 с; повторить через `Retry-After` секунд."
+      headers:
+        Retry-After:
+          schema: {type: integer}
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type: {type: string}
+        title: {type: string}
+        status: {type: integer}
+        code:
+          type: string
+          enum: [BAD_PARAMS, WINDOW_TOO_LARGE, UNAUTHORIZED, UNKNOWN_INSTRUMENT, NOT_FOUND,
+                 METHOD_NOT_ALLOWED, BAD_HOST, BUSY, INTERNAL, HTTP_ERROR]
+        detail: {type: string}
+
+    Link:
+      type: object
+      required: [href]
+      properties:
+        href: {type: string}
+        templated: {type: boolean}
+
+    Links:
+      type: object
+      additionalProperties: {$ref: "#/components/schemas/Link"}
+
+    Time:
+      type: string
+      format: date-time
+    OptTime:
+      type: [string, "null"]
+      format: date-time
+
+    Window:
+      type: object
+      required: [from, to]
+      properties:
+        from: {$ref: "#/components/schemas/Time"}
+        to: {$ref: "#/components/schemas/Time"}
+
+    Root:
+      type: object
+      required: [version, _links]
+      properties:
+        version: {type: string}
+        _links: {$ref: "#/components/schemas/Links"}
+
+    DataState:
+      type: object
+      required: [state, reasons, since]
+      properties:
+        state:
+          type: string
+          enum: [OK, DEGRADED, UNKNOWN]
+          description: UNKNOWN — процесс сбора ещё не сообщал о состоянии инструмента.
+        reasons:
+          type: array
+          items: {type: string}
+          description: Причины SPEC-0004 (stream_gap, stream_silence, latency, …).
+        since: {$ref: "#/components/schemas/OptTime"}
+
+    Instrument:
+      type: object
+      additionalProperties: false
+      required: [instrument, id, type, tick_size, lot_size, secid, contract, data_state,
+                 last_trade_at, verified_until, baseline, detectors, _links]
+      properties:
+        instrument: {type: string, description: Ключ хранения.}
+        id: {type: string}
+        type: {type: string, enum: [share, continuous_futures, futures_contract]}
+        tick_size: {type: number}
+        lot_size: {type: integer}
+        secid:
+          type: [string, "null"]
+          description: Тикер биржи сегодня; у непрерывного фьючерса — контракт из решения ролла (null — решения нет).
+        contract:
+          description: Только у непрерывных фьючерсов — решение ролла на сегодня (SPEC-0014).
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [day, reason]
+              properties:
+                day: {type: string, format: date}
+                reason: {type: string, description: "nearest / last_day / volume"}
+        data_state: {$ref: "#/components/schemas/DataState"}
+        last_trade_at: {$ref: "#/components/schemas/OptTime"}
+        verified_until:
+          $ref: "#/components/schemas/OptTime"
+          description: До этого момента данные сверены с лентой Мосбиржи (SPEC-0005).
+        baseline:
+          type: object
+          required: [days, final, archive, quality, min_days]
+          properties:
+            days: {type: integer, minimum: 0}
+            final: {type: integer, minimum: 0}
+            archive: {type: integer, minimum: 0}
+            quality: {type: string, enum: [pure, mixed, empty]}
+            min_days: {type: integer}
+        detectors:
+          type: object
+          required: [enabled, reason]
+          properties:
+            enabled: {type: boolean}
+            reason:
+              type: [string, "null"]
+              enum: [signals_disabled, norms_pending, baseline_short, norms_failed, null]
+        _links: {$ref: "#/components/schemas/Links"}
+
+    InstrumentList:
+      type: object
+      required: [generated_at, instruments, _links]
+      properties:
+        generated_at: {$ref: "#/components/schemas/Time"}
+        instruments:
+          type: array
+          items: {$ref: "#/components/schemas/Instrument"}
+        _links: {$ref: "#/components/schemas/Links"}
+
+    Event:
+      type: object
+      additionalProperties: false
+      required: [signal_id, instrument, secid, type, class, direction, timeframe, timestamp, window,
+                 emitted_at, verify_deadline, status, outcome, reason, resolved_at,
+                 baseline_quality, baseline_days, payload, _links]
+      properties:
+        signal_id: {type: string}
+        instrument: {type: string}
+        secid: {type: string}
+        type: {type: string, enum: [large_aggressor, volume_spike, stacked_imbalance, absorption]}
+        class: {type: string, enum: [fast, level]}
+        direction: {type: string, enum: [long, short, neutral]}
+        timeframe: {type: string}
+        timestamp: {$ref: "#/components/schemas/Time"}
+        window: {$ref: "#/components/schemas/Window"}
+        emitted_at: {$ref: "#/components/schemas/Time"}
+        verify_deadline: {$ref: "#/components/schemas/Time"}
+        status:
+          type: string
+          enum: [PENDING, CONFIRMED, REVOKED, SUPPRESSED]
+        outcome:
+          type: [string, "null"]
+          enum: [VERIFIED, REPAIRED, null]
+        reason:
+          type: [string, "null"]
+          description: >-
+            REVOKED — gap / repaired_changed_result / extra_trades / verification_unavailable;
+            SUPPRESSED — degraded / degraded_minute / signals_paused (SPEC-0001, SPEC-0008).
+        resolved_at: {$ref: "#/components/schemas/OptTime"}
+        baseline_quality: {type: string, enum: [pure, mixed]}
+        baseline_days:
+          type: object
+          required: [final, archive]
+          properties:
+            final: {type: integer}
+            archive: {type: integer}
+        payload:
+          description: Параметры детектора — схемы AsyncAPI `cluster-source-events`.
+          oneOf:
+            - $ref: "../asyncapi/cluster-source-events.asyncapi.yaml#/components/schemas/LargeAggressorPayload"
+            - $ref: "../asyncapi/cluster-source-events.asyncapi.yaml#/components/schemas/VolumeSpikePayload"
+            - $ref: "../asyncapi/cluster-source-events.asyncapi.yaml#/components/schemas/StackedImbalancePayload"
+            - $ref: "../asyncapi/cluster-source-events.asyncapi.yaml#/components/schemas/AbsorptionPayload"
+        _links: {$ref: "#/components/schemas/Links"}
+
+    EventList:
+      type: object
+      required: [window, counts, events, _links]
+      properties:
+        window: {$ref: "#/components/schemas/Window"}
+        counts:
+          type: object
+          required: [pending, confirmed, revoked, suppressed]
+          description: По всему окну с фильтрами, не по странице.
+          properties:
+            pending: {type: integer}
+            confirmed: {type: integer}
+            revoked: {type: object, additionalProperties: {type: integer}, description: По причинам.}
+            suppressed: {type: object, additionalProperties: {type: integer}, description: По причинам.}
+        events:
+          type: array
+          items: {$ref: "#/components/schemas/Event"}
+        _links: {$ref: "#/components/schemas/Links"}
+
+    Span:
+      type: object
+      required: [from, to]
+      properties:
+        from: {$ref: "#/components/schemas/Time"}
+        to: {$ref: "#/components/schemas/Time"}
+
+    MarkedSpan:
+      type: object
+      required: [from, to, reasons]
+      properties:
+        from: {$ref: "#/components/schemas/Time"}
+        to: {$ref: "#/components/schemas/Time"}
+        reasons: {type: array, items: {type: string}}
+
+    Interval:
+      type: object
+      required: [from, to, reasons]
+      description: Состояние DEGRADED от перехода до следующего перехода; to = null — активно сейчас.
+      properties:
+        from: {$ref: "#/components/schemas/Time"}
+        to: {$ref: "#/components/schemas/OptTime"}
+        reasons: {type: array, items: {type: string}}
+
+    Verdicts:
+      type: object
+      required: [verified_until, gap, repaired]
+      properties:
+        verified_until: {$ref: "#/components/schemas/OptTime"}
+        gap: {type: array, items: {$ref: "#/components/schemas/Span"}}
+        repaired: {type: array, items: {$ref: "#/components/schemas/Span"}}
+
+    QualityList:
+      type: object
+      required: [window, instruments, _links]
+      properties:
+        window: {$ref: "#/components/schemas/Window"}
+        instruments:
+          type: array
+          items:
+            type: object
+            required: [instrument, state, intervals, marked, verdicts]
+            properties:
+              instrument: {type: string}
+              state: {$ref: "#/components/schemas/DataState"}
+              intervals: {type: array, items: {$ref: "#/components/schemas/Interval"}}
+              marked:
+                type: array
+                items: {$ref: "#/components/schemas/MarkedSpan"}
+                description: Минуты DEGRADED (SPEC-0004), склеенные в отрезки по причинам.
+              verdicts: {$ref: "#/components/schemas/Verdicts"}
+        _links: {$ref: "#/components/schemas/Links"}
+
+    WindowQuality:
+      type: object
+      required: [days, marked, gap, repaired, verified_until]
+      description: Качество окна данных (SPEC-0016 G-3).
+      properties:
+        days:
+          type: array
+          items:
+            type: object
+            required: [day, source, verdict]
+            properties:
+              day: {type: string, format: date}
+              source: {type: string, enum: [parquet, sqlite]}
+              verdict:
+                type: [string, "null"]
+                enum: [FINAL, ARCHIVE_CONSISTENT, MISMATCH, UNVERIFIABLE, null]
+                description: Вердикт торгового дня SPEC-0006; null — не проверен или день выходных.
+        marked: {type: array, items: {$ref: "#/components/schemas/MarkedSpan"}}
+        gap: {type: array, items: {$ref: "#/components/schemas/Span"}}
+        repaired: {type: array, items: {$ref: "#/components/schemas/Span"}}
+        verified_until: {$ref: "#/components/schemas/OptTime"}
+
+    Candle:
+      type: object
+      additionalProperties: false
+      required: [t, o, h, l, c, volume, buy_volume, sell_volume, unknown_volume, delta, trades]
+      properties:
+        t: {$ref: "#/components/schemas/Time"}
+        o: {type: number}
+        h: {type: number}
+        l: {type: number}
+        c: {type: number}
+        volume: {type: integer, description: Лоты, все сделки.}
+        buy_volume: {type: integer}
+        sell_volume: {type: integer}
+        unknown_volume: {type: integer, description: Сделки без стороны (аукционы).}
+        delta: {type: integer}
+        trades: {type: integer}
+
+    Candles:
+      type: object
+      required: [instrument, tf, window, candles, contracts, quality, _links]
+      properties:
+        instrument: {type: string}
+        tf: {type: string, enum: ["1m", "5m", "15m", "1h"]}
+        window: {$ref: "#/components/schemas/Window"}
+        candles: {type: array, items: {$ref: "#/components/schemas/Candle"}}
+        contracts:
+          type: array
+          description: Тикер биржи по дням окна (решения ролла SPEC-0014).
+          items:
+            type: object
+            required: [day, secid]
+            properties:
+              day: {type: string, format: date}
+              secid: {type: [string, "null"]}
+        quality: {$ref: "#/components/schemas/WindowQuality"}
+        _links: {$ref: "#/components/schemas/Links"}
+
+    Footprint:
+      type: object
+      required: [instrument, window, tick_size, levels, totals, quality, _links]
+      properties:
+        instrument: {type: string}
+        window: {$ref: "#/components/schemas/Window"}
+        tick_size: {type: number}
+        levels:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [price, buy_volume, sell_volume, delta]
+            properties:
+              price: {type: number}
+              buy_volume: {type: integer}
+              sell_volume: {type: integer}
+              delta: {type: integer}
+        totals:
+          type: object
+          required: [volume, buy_volume, sell_volume, unknown_volume, delta, poc, high, low]
+          properties:
+            volume: {type: integer}
+            buy_volume: {type: integer}
+            sell_volume: {type: integer}
+            unknown_volume: {type: integer}
+            delta: {type: integer}
+            poc: {type: [number, "null"], description: Цена с наибольшим объёмом покупок и продаж.}
+            high: {type: [number, "null"]}
+            low: {type: [number, "null"]}
+        quality: {$ref: "#/components/schemas/WindowQuality"}
+        _links: {$ref: "#/components/schemas/Links"}

@@ -66,6 +66,12 @@ SUPPRESS_DEGRADED = "degraded"
 SUPPRESS_DEGRADED_MINUTE = "degraded_minute"
 SUPPRESS_PAUSED = "signals_paused"
 
+#: Причины выключенных детекторов инструмента (SPEC-0016, ``/api/v1/instruments``).
+DETECTORS_SIGNALS_DISABLED = "signals_disabled"
+DETECTORS_NORMS_PENDING = "norms_pending"
+DETECTORS_BASELINE_SHORT = "baseline_short"
+DETECTORS_NORMS_FAILED = "norms_failed"
+
 
 def _counts(values: pd.Series) -> dict[str, int]:
     return {str(k): int(v) for k, v in values.fillna("").value_counts().items()}
@@ -107,6 +113,8 @@ class SignalEngine:
         self._norms: dict[str, Norms] = {}
         self._detectors: dict[str, list[Detector]] = {}
         self._paused: dict[str, tuple[datetime, datetime]] = {}
+        #: Почему детекторы инструмента выключены (SPEC-0016): нет записи — нормы не считались.
+        self._off_reason: dict[str, str] = {}
         self.suppressed: Counter[str] = Counter()
 
     # ------------------------------------------------------------------ #
@@ -144,6 +152,7 @@ class SignalEngine:
                 )
             except Exception as exc:  # noqa: BLE001 - один инструмент не роняет движок
                 logger.error("Ошибка расчёта норм %s: %s", name, exc)
+                self._off_reason[name] = DETECTORS_NORMS_FAILED  # прежние нормы, если были, в силе
                 continue
             if norms is None:
                 if name in self._norms or name not in self._detectors:
@@ -154,6 +163,7 @@ class SignalEngine:
                     )
                 self._norms.pop(name, None)
                 self._detectors[name] = []
+                self._off_reason[name] = DETECTORS_BASELINE_SHORT
                 continue
             self._norms[name] = norms
             self._detectors[name] = [
@@ -166,6 +176,19 @@ class SignalEngine:
             len(self._norms),
             len(self._instruments),
         )
+
+    def detector_status(self, name: str) -> str | None:
+        """Почему детекторы инструмента выключены (SPEC-0016) или ``None`` — включены.
+
+        ``norms_pending`` — нормы ещё не считались (до стартового обслуживания),
+        ``baseline_short`` — в окне норм меньше ``baseline_min_days`` (G-6),
+        ``norms_failed`` — ошибка расчёта норм. Только чтение памяти движка.
+        """
+        if name not in self._instruments:
+            return DETECTORS_SIGNALS_DISABLED
+        if name in self._norms:
+            return None
+        return self._off_reason.get(name, DETECTORS_NORMS_PENDING)
 
     # ------------------------------------------------------------------ #
     # Детектирование и выдача

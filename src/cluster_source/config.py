@@ -200,6 +200,22 @@ class LogConfig:
 
 
 @dataclass(frozen=True)
+class ApiConfig:
+    """REST API только для чтения для UI (SPEC-0016). Адрес всегда ``127.0.0.1``;
+    ключ — только переменная окружения ``CLUSTER_SOURCE_API_TOKEN``."""
+
+    enabled: bool = False
+    port: int = 8103
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> ApiConfig:
+        port = int(raw.get("port", 8103))
+        if not 1 <= port <= 65535:
+            raise ValueError(f"api.port: {port} — вне 1…65535")
+        return cls(enabled=bool(raw.get("enabled", False)), port=port)
+
+
+@dataclass(frozen=True)
 class RedisConfig:
     """Redis робота для событий ClusterSource (SPEC-0008). Пароль — только из
     переменной окружения ``CLUSTER_SOURCE_REDIS_PASSWORD``."""
@@ -323,6 +339,8 @@ class AppConfig:
     #: (0 — не хранить); ``contracts`` инструмента важнее.
     futures_contracts: int = 2
     log: LogConfig = field(default_factory=LogConfig)
+    #: SPEC-0016: локальный REST API только для чтения (по умолчанию выключен).
+    api: ApiConfig = field(default_factory=ApiConfig)
 
     def contracts_of(self, instrument: Instrument) -> int:
         """Число хранимых контрактов актива (SPEC-0014)."""
@@ -396,6 +414,7 @@ class AppConfig:
             signals=SignalsConfig.from_raw(raw.get("signals", {}) or {}),
             futures_contracts=futures_contracts,
             log=LogConfig(dir=Path(str(log_raw.get("dir", "logs"))), retention_days=retention_days),
+            api=ApiConfig.from_raw(raw.get("api", {}) or {}),
         )
 
     @property

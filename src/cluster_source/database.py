@@ -69,6 +69,10 @@ class MarketDataRepository:
         self._memory_dir.mkdir(parents=True, exist_ok=True)
         self._db_path = self._memory_dir / f"{instrument.storage_name}.sqlite3"
 
+    def exists(self) -> bool:
+        """Есть ли база инструмента: API чтения (SPEC-0016 G-1) её не создаёт."""
+        return self._db_path.exists()
+
     # ------------------------------------------------------------------ #
     # Управление подключениями
     # ------------------------------------------------------------------ #
@@ -646,6 +650,30 @@ class MarketDataRepository:
         if row is None:
             return None
         return {"since": row[0], "state": row[1], "reasons": [r for r in row[2].split(",") if r]}
+
+    def quality_events_between(self, start: datetime, end: datetime) -> list[tuple[str, str, str]]:
+        """Переходы ``(момент, состояние, причины)`` с моментом в ``[start, end)`` по порядку
+        записи, плюс последний переход до ``start`` и первый с ``end`` (SPEC-0016):
+        по ним видно состояние на начало окна и конец интервала, открытого в окне."""
+        start, end = self._as_utc(start), self._as_utc(end)
+        lo, hi = start.isoformat(), end.isoformat()
+        with self.session() as conn:
+            before = conn.execute(
+                "SELECT rowid, ts, state, reasons FROM quality_events WHERE ts < ?"
+                " ORDER BY rowid DESC LIMIT 1",
+                (lo,),
+            ).fetchall()
+            inside = conn.execute(
+                "SELECT rowid, ts, state, reasons FROM quality_events WHERE ts >= ? AND ts < ?"
+                " ORDER BY rowid",
+                (lo, hi),
+            ).fetchall()
+            after = conn.execute(
+                "SELECT rowid, ts, state, reasons FROM quality_events WHERE ts >= ?"
+                " ORDER BY rowid LIMIT 1",
+                (hi,),
+            ).fetchall()
+        return [(str(r[1]), str(r[2]), str(r[3])) for r in [*before, *inside, *after]]
 
     def last_tick_time(self) -> datetime | None:
         """Время последней сделки в горячем хранилище (UTC) или ``None``."""
@@ -1858,6 +1886,81 @@ class SignalRepository:
             params.append(ticker)
         with self.session() as conn:
             return pd.read_sql_query(sql + " ORDER BY window_to", conn, params=tuple(params))
+
+    def exists(self) -> bool:
+        """Есть ли база сигналов: API чтения (SPEC-0016 G-1) её не создаёт."""
+        return self._db_path.exists()
+
+    @staticmethod
+    def _signal_filter(
+        start: str,
+        end: str,
+        tickers: Sequence[str] = (),
+        types: Sequence[str] = (),
+        statuses: Sequence[str] = (),
+        secids: Sequence[str] = (),
+    ) -> tuple[str, list[str]]:
+        where = "window_to >= ? AND window_to < ?"
+        params: list[str] = [start, end]
+        for column, values in (
+            ("ticker", tickers),
+            ("event_type", types),
+            ("status", statuses),
+            ("json_extract(event_json, '$.secid')", secids),
+        ):
+            if values:
+                where += f" AND {column} IN ({', '.join('?' * len(values))})"
+                params.extend(values)
+        return where, params
+
+    def query_signals(
+        self,
+        start: str,
+        end: str,
+        *,
+        tickers: Sequence[str] = (),
+        types: Sequence[str] = (),
+        statuses: Sequence[str] = (),
+        secids: Sequence[str] = (),
+        before: tuple[str, str] | None = None,
+        limit: int = 200,
+    ) -> pd.DataFrame:
+        """Сигналы с концом окна в ``[start, end)`` по фильтрам, новые сверху (SPEC-0016).
+
+        Страница — по ключу (``window_to``, ``signal_id``): ``before`` — ключ
+        последней строки предыдущей страницы.
+        """
+        where, params = self._signal_filter(start, end, tickers, types, statuses, secids)
+        if before is not None:
+            where += " AND (window_to < ? OR (window_to = ? AND signal_id < ?))"
+            params.extend([before[0], before[0], before[1]])
+        sql = (
+            "SELECT signal_id, ticker, event_type, class, direction, window_from, window_to,"
+            " verify_deadline, status, outcome, reason, emitted_at, resolved_at, event_json"
+            f" FROM signals WHERE {where} ORDER BY window_to DESC, signal_id DESC LIMIT ?"
+        )
+        with self.session() as conn:
+            return pd.read_sql_query(sql, conn, params=[*params, str(limit)])
+
+    def count_signals(
+        self,
+        start: str,
+        end: str,
+        *,
+        tickers: Sequence[str] = (),
+        types: Sequence[str] = (),
+        statuses: Sequence[str] = (),
+        secids: Sequence[str] = (),
+    ) -> list[tuple[str, str | None, int]]:
+        """Число сигналов окна по ``(статус, причина)`` с теми же фильтрами (SPEC-0016)."""
+        where, params = self._signal_filter(start, end, tickers, types, statuses, secids)
+        with self.session() as conn:
+            rows = conn.execute(
+                f"SELECT status, reason, COUNT(*) FROM signals WHERE {where}"
+                " GROUP BY status, reason",
+                params,
+            ).fetchall()
+        return [(str(r[0]), None if r[1] is None else str(r[1]), int(r[2])) for r in rows]
 
     # ------------------------------------------------------------------ #
     # Outbox

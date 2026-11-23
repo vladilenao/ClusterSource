@@ -9,12 +9,12 @@
 from __future__ import annotations
 
 import logging
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 import pandas as pd
 
-from cluster_source.config import AppConfig
+from cluster_source.config import AppConfig, Instrument
 from cluster_source.contracts import decided_ticker
 from cluster_source.database import IssTapeRepository, MarketDataRepository, SignalRepository
 
@@ -25,6 +25,77 @@ RESULT_COLUMNS = ["timestamp", "price", "buy_volume", "sell_volume", "delta"]
 
 def _round_price(series: pd.Series, tick_size: float) -> pd.Series:
     return (series / tick_size).round().astype(float) * tick_size
+
+
+def load_ticks(
+    repo: MarketDataRepository, start_time: datetime, end_time: datetime, ticker: str | None = None
+) -> pd.DataFrame:
+    """Тики ``[start_time, end_time)`` из обоих хранилищ, как их видит робот.
+
+    Источник выбирается по дню (UTC) целиком: за день, у которого есть
+    Parquet, берётся Parquet, иначе SQLite. Parquet — архивная копия SQLite
+    либо перекачанный официальный архив, поэтому у него приоритет. Так
+    сделки не учитываются дважды, а одинаковые сделки не схлопываются.
+    SQLite читается только за дни без Parquet (SPEC-0016: чтение SQLite в
+    25–50 раз дороже). Колонка ``timestamp`` — UTC.
+    """
+    ticker = ticker or repo.instrument.storage_name
+    if start_time.tzinfo is None:
+        start_time = start_time.replace(tzinfo=UTC)
+    if end_time.tzinfo is None:
+        end_time = end_time.replace(tzinfo=UTC)
+
+    frames: list[pd.DataFrame] = []
+    try:
+        frames.append(repo.read_parquet(start_time, end_time))
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Ошибка чтения Parquet для %s: %s", ticker, exc)
+
+    cold_days = repo.parquet_days_available()
+    for seg_start, seg_end in _hot_segments(start_time, end_time, cold_days):
+        frames.append(repo.read_ticks(seg_start, seg_end, ticker=ticker))
+
+    non_empty = [f for f in frames if not f.empty]
+    if not non_empty:
+        return pd.DataFrame(columns=["timestamp", "price", "volume", "direction"])
+    df = pd.concat(non_empty, ignore_index=True)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    return df
+
+
+def _hot_segments(
+    start: datetime, end: datetime, cold_days: set[str]
+) -> list[tuple[datetime, datetime]]:
+    """Отрезки ``[start, end)`` по дням UTC без Parquet — их читают из SQLite."""
+    segments: list[tuple[datetime, datetime]] = []
+    day = datetime(start.year, start.month, start.day, tzinfo=UTC)
+    while day < end:
+        nxt = day + timedelta(days=1)
+        if day.strftime("%Y-%m-%d") not in cold_days:
+            lo, hi = max(day, start), min(nxt, end)
+            if segments and segments[-1][1] == lo:
+                segments[-1] = (segments[-1][0], hi)
+            else:
+                segments.append((lo, hi))
+        day = nxt
+    return segments
+
+
+def _instrument_of(config: AppConfig, repo: MarketDataRepository, ticker: str) -> Instrument:
+    found = next((i for i in config.instruments if i.storage_name == ticker), None)
+    return found if found is not None else repo.instrument
+
+
+def _prepare(df: pd.DataFrame, tick_size: float) -> pd.DataFrame:
+    """Цена — по шагу инструмента, объём покупок / продаж / без стороны."""
+    df = df.copy()
+    df["price"] = _round_price(df["price"].astype(float), tick_size)
+    df["volume"] = df["volume"].astype(int)
+    df["direction"] = df["direction"].astype(str).str.upper()
+    df["buy_volume"] = np.where(df["direction"] == "BUY", df["volume"], 0)
+    df["sell_volume"] = np.where(df["direction"] == "SELL", df["volume"], 0)
+    df["unknown_volume"] = df["volume"] - df["buy_volume"] - df["sell_volume"]
+    return df
 
 
 def get_cluster_data(
@@ -38,52 +109,16 @@ def get_cluster_data(
     """Возвращает footprint-данные для ``ticker`` за [``start_time``, ``end_time``).
 
     Автоматически объединяет SQLite (свежие) и Parquet (историю): за день,
-    у которого есть Parquet-файл, берётся Parquet, иначе SQLite. Цены
-    округляются до ``tick_size`` инструмента перед группировкой. Без сделок в
-    интервале возвращается пустой DataFrame с колонками результата.
+    у которого есть Parquet-файл, берётся Parquet, иначе SQLite
+    (:func:`load_ticks`). Цены округляются до ``tick_size`` инструмента
+    перед группировкой. Без сделок в интервале возвращается пустой DataFrame
+    с колонками результата.
     """
-    instrument = next(
-        (i for i in config.instruments if i.storage_name == ticker),
-        None,
-    )
-    if instrument is None:
-        instrument = repo.instrument
-    tick_size = float(instrument.tick_size)
-
-    if start_time.tzinfo is None:
-        start_time = start_time.replace(tzinfo=UTC)
-    if end_time.tzinfo is None:
-        end_time = end_time.replace(tzinfo=UTC)
-
-    frames: list[pd.DataFrame] = []
-    try:
-        frames.append(repo.read_parquet(start_time, end_time))
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.warning("Ошибка чтения Parquet для %s: %s", ticker, exc)
-
-    # После архивации день живёт и в горячем SQLite (окно 7 дней), и в Parquet.
-    # Источник выбирается по дню целиком: Parquet — архивная копия SQLite
-    # либо перекачанный официальный архив, поэтому у него приоритет. Так
-    # сделки не учитываются дважды, а одинаковые сделки не схлопываются.
-    hot = repo.read_ticks(start_time, end_time, ticker=ticker)
-    if not hot.empty:
-        cold_days = repo.parquet_days_available()
-        hot = hot[~hot["timestamp"].dt.strftime("%Y-%m-%d").isin(cold_days)]
-    frames.append(hot)
-
-    non_empty = [f for f in frames if not f.empty]
-    if not non_empty:
+    tick_size = float(_instrument_of(config, repo, ticker).tick_size)
+    df = load_ticks(repo, start_time, end_time, ticker)
+    if df.empty:
         return pd.DataFrame(columns=RESULT_COLUMNS)
-    df = pd.concat(non_empty, ignore_index=True)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-
-    df["price"] = _round_price(df["price"].astype(float), tick_size)
-    df["volume"] = df["volume"].astype(int)
-    df["direction"] = df["direction"].astype(str).str.upper()
-
-    df["buy_volume"] = np.where(df["direction"] == "BUY", df["volume"], 0)
-    df["sell_volume"] = np.where(df["direction"] == "SELL", df["volume"], 0)
-
+    df = _prepare(df, tick_size)
     result = (
         df.groupby([pd.Grouper(key="timestamp", freq=timeframe), "price"])
         .agg(
@@ -95,6 +130,130 @@ def get_cluster_data(
     result["delta"] = result["buy_volume"] - result["sell_volume"]
     result = result.sort_values(["timestamp", "price"]).reset_index(drop=True)
     return result[RESULT_COLUMNS]
+
+
+# ---------------------------------------------------------------------- #
+# Свечи и footprint бара для UI (SPEC-0016)
+# ---------------------------------------------------------------------- #
+#: Таймфреймы свечей API → частота pandas.
+CANDLE_TIMEFRAMES: dict[str, str] = {"1m": "1min", "5m": "5min", "15m": "15min", "1h": "1h"}
+CANDLE_COLUMNS = [
+    "timestamp",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "buy_volume",
+    "sell_volume",
+    "unknown_volume",
+    "delta",
+    "trades",
+]
+LEVEL_COLUMNS = ["price", "buy_volume", "sell_volume", "delta"]
+
+
+def get_candles(
+    config: AppConfig,
+    repo: MarketDataRepository,
+    ticker: str,
+    start_time: datetime,
+    end_time: datetime,
+    timeframe: str = "5m",
+) -> pd.DataFrame:
+    """Свечи по тикам ``[start_time, end_time)`` (SPEC-0016 G-6).
+
+    Тики — те же, что у :func:`get_cluster_data` (:func:`load_ticks`), цена
+    округлена до шага. Границы баров — по UTC. Объём — в лотах; сделки без
+    стороны входят в ``volume`` и ``unknown_volume``, но не в дельту. Бары
+    без сделок не возвращаются.
+    """
+    freq = CANDLE_TIMEFRAMES[timeframe]
+    tick_size = float(_instrument_of(config, repo, ticker).tick_size)
+    df = load_ticks(repo, start_time, end_time, ticker)
+    if df.empty:
+        return pd.DataFrame(columns=CANDLE_COLUMNS)
+    df = _prepare(df, tick_size).sort_values("timestamp", kind="stable")
+    bars = (
+        df.groupby(pd.Grouper(key="timestamp", freq=freq, origin="epoch"))
+        .agg(
+            open=("price", "first"),
+            high=("price", "max"),
+            low=("price", "min"),
+            close=("price", "last"),
+            volume=("volume", "sum"),
+            buy_volume=("buy_volume", "sum"),
+            sell_volume=("sell_volume", "sum"),
+            unknown_volume=("unknown_volume", "sum"),
+            trades=("volume", "size"),
+        )
+        .reset_index()
+    )
+    bars = bars[bars["trades"] > 0].reset_index(drop=True)
+    bars["delta"] = bars["buy_volume"] - bars["sell_volume"]
+    return bars[CANDLE_COLUMNS]
+
+
+def empty_totals() -> dict[str, object]:
+    """Итоги бара без сделок (:func:`get_footprint`)."""
+    return {
+        "volume": 0,
+        "buy_volume": 0,
+        "sell_volume": 0,
+        "unknown_volume": 0,
+        "delta": 0,
+        "poc": None,
+        "high": None,
+        "low": None,
+    }
+
+
+def get_footprint(
+    config: AppConfig,
+    repo: MarketDataRepository,
+    ticker: str,
+    start_time: datetime,
+    end_time: datetime,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Footprint одного бара ``[start_time, end_time)`` целиком и его итоги (SPEC-0016).
+
+    Уровни считаются как в :func:`get_cluster_data` (те же тики и округление),
+    но по всему окну, а не по сетке ``pd.Grouper``. Итоги: ``volume``,
+    ``buy_volume``, ``sell_volume``, ``unknown_volume``, ``delta``, ``poc``
+    (цена с наибольшим объёмом покупок и продаж; при равенстве — нижняя),
+    ``high``, ``low``. Объём свечи того же окна = Σ уровней + ``unknown_volume`` (G-6).
+    """
+    tick_size = float(_instrument_of(config, repo, ticker).tick_size)
+    df = load_ticks(repo, start_time, end_time, ticker)
+    totals = empty_totals()
+    if df.empty:
+        return pd.DataFrame(columns=LEVEL_COLUMNS), totals
+    df = _prepare(df, tick_size)
+    levels = (
+        df.groupby("price")
+        .agg(buy_volume=("buy_volume", "sum"), sell_volume=("sell_volume", "sum"))
+        .reset_index()
+        .sort_values("price")
+        .reset_index(drop=True)
+    )
+    levels["delta"] = levels["buy_volume"] - levels["sell_volume"]
+    traded = levels["buy_volume"] + levels["sell_volume"]
+    buy, sell = int(df["buy_volume"].sum()), int(df["sell_volume"].sum())
+    totals.update(
+        {
+            "volume": int(df["volume"].sum()),
+            "buy_volume": buy,
+            "sell_volume": sell,
+            "unknown_volume": int(df["unknown_volume"].sum()),
+            "delta": buy - sell,
+            "poc": float(levels["price"].iloc[int(traded.to_numpy().argmax())])
+            if traded.max() > 0
+            else None,
+            "high": float(df["price"].max()),
+            "low": float(df["price"].min()),
+        }
+    )
+    return levels[LEVEL_COLUMNS], totals
 
 
 def get_degraded_minutes(
@@ -331,3 +490,154 @@ def get_signal_stats(repo: SignalRepository, start: datetime, end: datetime) -> 
         delays.rename("verify_delay_min").reset_index(), on=["ticker", "event_type"], how="left"
     )
     return out
+
+
+def query_signals(
+    repo: SignalRepository,
+    start: datetime,
+    end: datetime,
+    *,
+    tickers: list[str] | None = None,
+    types: list[str] | None = None,
+    statuses: list[str] | None = None,
+    secids: list[str] | None = None,
+    before: tuple[str, str] | None = None,
+    limit: int = 200,
+) -> pd.DataFrame:
+    """Сигналы с концом окна в ``[start, end)`` по фильтрам, новые сверху, страницей
+    (SPEC-0016). ``before`` — ключ (``window_to``, ``signal_id``) конца прошлой страницы."""
+    return repo.query_signals(
+        _utc_iso(start),
+        _utc_iso(end),
+        tickers=tickers or (),
+        types=types or (),
+        statuses=statuses or (),
+        secids=secids or (),
+        before=before,
+        limit=limit,
+    )
+
+
+def count_signals(
+    repo: SignalRepository,
+    start: datetime,
+    end: datetime,
+    *,
+    tickers: list[str] | None = None,
+    types: list[str] | None = None,
+    statuses: list[str] | None = None,
+    secids: list[str] | None = None,
+) -> list[tuple[str, str | None, int]]:
+    """Число сигналов окна по ``(статус, причина)`` с фильтрами :func:`query_signals`."""
+    return repo.count_signals(
+        _utc_iso(start),
+        _utc_iso(end),
+        tickers=tickers or (),
+        types=types or (),
+        statuses=statuses or (),
+        secids=secids or (),
+    )
+
+
+# ---------------------------------------------------------------------- #
+# Качество окна для UI (SPEC-0016 G-3)
+# ---------------------------------------------------------------------- #
+MINUTE = timedelta(minutes=1)
+
+
+def parse_utc(value: object) -> datetime:
+    """Время из хранилища или запроса → aware UTC."""
+    moment: datetime = pd.Timestamp(str(value)).to_pydatetime()
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+
+def minute_runs(minutes: list[tuple[datetime, tuple[str, ...]]]) -> list[dict[str, object]]:
+    """Склеивает соседние минуты с одинаковыми причинами в отрезки ``{from, to, reasons}``
+    (``to`` — конец последней минуты)."""
+    runs: list[dict[str, object]] = []
+    for minute, reasons in sorted(minutes):
+        last = runs[-1] if runs else None
+        if last is not None and last["to"] == minute and last["reasons"] == list(reasons):
+            last["to"] = minute + MINUTE
+        else:
+            runs.append({"from": minute, "to": minute + MINUTE, "reasons": list(reasons)})
+    return runs
+
+
+def get_quality_intervals(
+    repo: MarketDataRepository, start_time: datetime, end_time: datetime
+) -> list[dict[str, object]]:
+    """Интервалы состояния ``DEGRADED``, пересекающие ``[start_time, end_time)`` (SPEC-0004).
+
+    Интервал — от перехода в ``DEGRADED`` до следующего перехода (``OK`` или
+    ``DEGRADED`` с другими причинами); ``to = None`` — активен сейчас.
+    Состояние на начало окна — по последнему переходу до него.
+    """
+    events = [
+        (parse_utc(ts), state, [r for r in reasons.split(",") if r])
+        for ts, state, reasons in repo.quality_events_between(start_time, end_time)
+    ]
+    start, end = parse_utc(start_time.isoformat()), parse_utc(end_time.isoformat())
+    intervals: list[dict[str, object]] = []
+    for idx, (moment, state, reasons) in enumerate(events):
+        if state != "DEGRADED":
+            continue
+        until = events[idx + 1][0] if idx + 1 < len(events) else None
+        if moment >= end or (until is not None and until <= start):
+            continue
+        intervals.append({"from": moment, "to": until, "reasons": reasons})
+    return intervals
+
+
+def get_marked_runs(
+    repo: MarketDataRepository, start_time: datetime, end_time: datetime
+) -> list[dict[str, object]]:
+    """Минуты ``DEGRADED`` окна (SPEC-0004), склеенные в отрезки по причинам."""
+    df = get_degraded_minutes(repo, start_time, end_time)
+    return minute_runs(
+        [
+            (m.to_pydatetime(), tuple(sorted(set(str(r).split(",")))))
+            for m, r in zip(df["minute"], df["reasons"], strict=True)
+        ]
+    )
+
+
+def get_verdict_runs(
+    repo: MarketDataRepository, start_time: datetime, end_time: datetime
+) -> dict[str, object]:
+    """Отрезки минут ``GAP`` и ``REPAIRED`` окна и ``verified_until`` (SPEC-0005)."""
+    df = get_minute_verdicts(repo, start_time, end_time)
+    out: dict[str, object] = {"verified_until": get_verified_until(repo)}
+    for status, key in (("GAP", "gap"), ("REPAIRED", "repaired")):
+        rows: list[object] = [] if df.empty else list(df.loc[df["status"] == status, "minute"])
+        runs = minute_runs([(parse_utc(m), ()) for m in rows])
+        out[key] = [{"from": r["from"], "to": r["to"]} for r in runs]
+    return out
+
+
+def get_window_quality(
+    repo: MarketDataRepository, start_time: datetime, end_time: datetime, days: set[str]
+) -> dict[str, object]:
+    """Качество окна данных для свечей и footprint (SPEC-0016 G-3).
+
+    ``days`` — дни UTC окна со сделками. Для каждого: источник (``parquet`` /
+    ``sqlite``, как в :func:`load_ticks`) и вердикт дня SPEC-0006 (``None`` —
+    не проверен; дни выходных входят в торговый день понедельника и своего
+    вердикта не имеют). Плюс отрезки ``DEGRADED`` / ``GAP`` / ``REPAIRED`` и
+    ``verified_until``.
+    """
+    cold = repo.parquet_days_available()
+    verdicts = repo.day_verdicts()
+    status = dict(zip(verdicts["trade_date"], verdicts["status"], strict=True))
+    return {
+        "days": [
+            {
+                "day": day,
+                "source": "parquet" if day in cold else "sqlite",
+                "verdict": status.get(day),
+            }
+            for day in sorted(days)
+        ],
+        "marked": get_marked_runs(repo, start_time, end_time),
+        **get_verdict_runs(repo, start_time, end_time),
+    }

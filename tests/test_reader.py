@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
+import pytest
 
 from cluster_source.config import AppConfig, Instrument, InstrumentType
 from cluster_source.database import MarketDataRepository
@@ -301,3 +302,49 @@ def test_unknown_direction_excluded_from_sides(share_config: AppConfig) -> None:
         share_config, repo, "SBER", now - timedelta(minutes=5), now + timedelta(minutes=5)
     )
     assert result["buy_volume"].sum() == 0 and result["sell_volume"].sum() == 0
+
+
+def test_cluster_data_skips_hot_for_parquet_days(
+    share_config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SPEC-0016 A-11: SQLite читается только за дни без Parquet; результат прежний —
+    за день с Parquet берётся Parquet, за остальные — SQLite."""
+    repo = _build_repo(share_config)
+    day = datetime(2026, 10, 12, tzinfo=UTC)
+    nxt = day + timedelta(days=1)
+    row = {"ticker": "SBER", "direction": "BUY"}
+    repo.insert_ticks(
+        [
+            {
+                **row,
+                "timestamp": day + timedelta(hours=8),
+                "price": 999.0,
+                "volume": 99,
+                "trade_id": "a",
+            },
+            {
+                **row,
+                "timestamp": nxt + timedelta(hours=8),
+                "price": 101.0,
+                "volume": 2,
+                "trade_id": "b",
+            },
+        ]
+    )
+    repo.write_parquet(
+        "2026-10-12",
+        pd.DataFrame([{**row, "timestamp": day + timedelta(hours=8), "price": 100.0, "volume": 5,
+                       "trade_id": "c"}]),
+    )  # fmt: skip
+    calls: list[tuple[datetime, datetime]] = []
+    original = repo.read_ticks
+
+    def spy(start: datetime, end: datetime, ticker: str | None = None) -> pd.DataFrame:
+        calls.append((start, end))
+        return original(start, end, ticker)
+
+    monkeypatch.setattr(repo, "read_ticks", spy)
+    start = day + timedelta(hours=6)
+    result = get_cluster_data(share_config, repo, "SBER", start, nxt + timedelta(days=2), "1D")
+    assert calls == [(nxt, nxt + timedelta(days=2))]  # 12.10 из SQLite не читается
+    assert list(zip(result["price"], result["buy_volume"], strict=True)) == [(100.0, 5), (101.0, 2)]
