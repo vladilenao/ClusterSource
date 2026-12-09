@@ -25,6 +25,8 @@ tags:
     description: Этап A — инструменты, события сигналов, качество данных.
   - name: График
     description: Этап B — свечи и footprint по тикам хранилища.
+  - name: Кластерные бары
+    description: SPEC-0017 — метки типа и силы каждого закрытого бара (классификатор bars-v1).
   - name: Служебное
 paths:
   /api/v1:
@@ -200,6 +202,45 @@ paths:
           content:
             application/hal+json:
               schema: {$ref: "#/components/schemas/Footprint"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/UnknownInstrument"}
+        "421": {$ref: "#/components/responses/BadHost"}
+        "503": {$ref: "#/components/responses/Busy"}
+  /api/v1/bars:
+    get:
+      tags: [Кластерные бары]
+      summary: Кластерные бары с меткой типа и силы
+      description: >-
+        Каждый закрытый бар таймфрейма с метками классификатора (SPEC-0017): тип
+        (D — толчковый, S — тормозной), направление (U/D), сила 1–3 по положению POC
+        относительно тела, дырка и супер-бар, эффект и место дельты, качество и ревизия.
+        Сетка — UTC от эпохи, как свечи робота и `/candles`; тики — те же, что у
+        `/candles` (OHLCV и дельта бара равны свече). Бар с неполными минутами
+        (`quality` не `ok`) — метка `NONE`. Бары без сделок и незакрытые не выдаются.
+        Окно — по `open_time`; лимит: 1m — 2 дня, 5m — 7 дней, 15m и 1h — 31 день; по
+        умолчанию — последние сутки. Длинный период — по `_links.next` / `_links.previous`.
+      operationId: getBars
+      parameters:
+        - {$ref: "#/components/parameters/Instrument"}
+        - name: tf
+          in: query
+          description: Таймфрейм из `bars.timeframes` конфигурации.
+          schema: {type: string, enum: ["1m", "5m", "15m", "1h"], default: "5m"}
+        - {$ref: "#/components/parameters/From"}
+        - {$ref: "#/components/parameters/To"}
+        - name: label
+          in: query
+          description: Фильтр по метке; повторяемый или через запятую.
+          schema:
+            type: array
+            items: {$ref: "#/components/schemas/BarLabel"}
+      responses:
+        "200":
+          description: Бары окна по возрастанию `open_time` и параметры классификатора.
+          content:
+            application/hal+json:
+              schema: {$ref: "#/components/schemas/Bars"}
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "404": {$ref: "#/components/responses/UnknownInstrument"}
@@ -587,4 +628,109 @@ components:
             high: {type: [number, "null"]}
             low: {type: [number, "null"]}
         quality: {$ref: "#/components/schemas/WindowQuality"}
+        _links: {$ref: "#/components/schemas/Links"}
+
+    BarLabel:
+      type: string
+      enum: [DU1, DU2, DU3, SU1, SU2, SU3, DD1, DD2, DD3, SD1, SD2, SD3, NONE]
+      description: >-
+        Тип (D — толчковый, S — тормозной), направление (U — бычий, D — медвежий), сила
+        (1 — самая сильная); NONE — метки нет, причина в `none_reason` (SPEC-0017).
+
+    ClusterBar:
+      type: object
+      additionalProperties: false
+      description: >-
+        Один закрытый бар (SPEC-0017). Те же поля несёт запись потока `cluster.bars`
+        (SPEC-0018). Ключ бара — `instrument` + `timeframe` + `open_time`; робот
+        сопоставляет инструмент по `secid`, как `cluster.events`.
+      required: [instrument, secid, timeframe, open_time, revision, quality, quality_reasons,
+                 classifier_version, open, high, low, close, volume, delta, level_step,
+                 poc_price, poc_body_pos, poc_bar_pos, label, kind, direction, grade,
+                 none_reason, gap_levels, super, delta_effect, delta_peak_pos, _links]
+      properties:
+        instrument: {type: string, description: Ключ хранения ClusterSource.}
+        secid:
+          type: [string, "null"]
+          description: Тикер биржи дня бара; у непрерывного фьючерса — решение ролла (SPEC-0014).
+        timeframe: {type: string, enum: ["1m", "5m", "15m", "1h"]}
+        open_time:
+          $ref: "#/components/schemas/Time"
+          description: Начало бара, UTC; сетка — от эпохи, как свечи робота.
+        revision:
+          type: string
+          enum: [preliminary, final]
+          description: >-
+            final — все минуты бара прошли сверку с лентой Мосбиржи (`open_time + tf ≤
+            verified_until`) или у дня вердикт FINAL; preliminary — бар ещё может измениться.
+        quality:
+          type: string
+          enum: [ok, degraded, gap]
+          description: >-
+            degraded — в минутах бара есть отметки SPEC-0004; gap — минуты GAP сверки
+            (SPEC-0005); вердикт дня FINAL — всегда ok. Не ok — метка NONE.
+        quality_reasons:
+          type: array
+          items: {type: string}
+          description: Причины SPEC-0004 и `gap`, по алфавиту; пусто при ok.
+        classifier_version: {type: string, description: "Например bars-v1."}
+        open: {type: number}
+        high: {type: number}
+        low: {type: number}
+        close: {type: number}
+        volume: {type: integer, description: Все сделки, лоты (как `/candles`).}
+        delta: {type: integer, description: Покупки − продажи, лоты.}
+        level_step: {type: number, description: Шаг уровней в ценах, с которым построен бар.}
+        poc_price:
+          type: [number, "null"]
+          description: Цена уровня с наибольшим объёмом покупок и продаж; null — нет сделок со стороной.
+        poc_body_pos:
+          type: [number, "null"]
+          description: (POC − низ тела) / тело в уровнях; < 0 — нижний хвост, > 1 — верхний; null у доджи.
+        poc_bar_pos:
+          type: [number, "null"]
+          description: (POC − Low) / (High − Low) в уровнях, 0…1; null, если High = Low.
+        label: {$ref: "#/components/schemas/BarLabel"}
+        kind: {type: [string, "null"], enum: [D, S, null]}
+        direction: {type: [string, "null"], enum: [U, D, null]}
+        grade: {type: [integer, "null"], enum: [1, 2, 3, null]}
+        none_reason:
+          type: [string, "null"]
+          enum: [quality, no_levels, doji, poc_tie, poc_middle, null]
+          description: Почему метка NONE; null у бара с меткой.
+        gap_levels:
+          type: [integer, "null"]
+          minimum: 0
+          description: Уровней строго между POC и ближайшим краем тела; только у силы 1.
+        super: {type: boolean, description: Сила 1 и дырка не меньше `super_min_gap_levels`.}
+        delta_effect:
+          type: [string, "null"]
+          enum: [strengthens, weakens, null]
+          description: Дельта по направлению бара усиливает D и ослабляет S, против — наоборот; null при дельте 0 и NONE.
+        delta_peak_pos:
+          type: [number, "null"]
+          minimum: 0
+          maximum: 1
+          description: Место уровня с наибольшей по модулю дельтой знака дельты бара; 0 — Low, 1 — High.
+        _links: {$ref: "#/components/schemas/Links"}
+
+    Bars:
+      type: object
+      required: [instrument, tf, window, classifier, bars, _links]
+      properties:
+        instrument: {type: string}
+        tf: {type: string, enum: ["1m", "5m", "15m", "1h"]}
+        window: {$ref: "#/components/schemas/Window"}
+        classifier:
+          type: object
+          additionalProperties: false
+          required: [version, level_step_ticks, min_body_levels, super_min_gap_levels, poc_tie]
+          description: Параметры, с которыми посчитаны бары ответа.
+          properties:
+            version: {type: string}
+            level_step_ticks: {type: integer, minimum: 1}
+            min_body_levels: {type: integer, minimum: 1}
+            super_min_gap_levels: {type: integer, minimum: 0}
+            poc_tie: {type: string, enum: [nearest_to_body]}
+        bars: {type: array, items: {$ref: "#/components/schemas/ClusterBar"}}
         _links: {$ref: "#/components/schemas/Links"}
