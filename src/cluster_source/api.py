@@ -38,7 +38,7 @@ import pandas as pd
 from aiohttp import web
 from yarl import URL
 
-from cluster_source import reader
+from cluster_source import cluster_bars, reader
 from cluster_source.config import AppConfig, Instrument
 from cluster_source.database import MarketDataRepository, SignalRepository
 
@@ -282,6 +282,7 @@ class ReadApi:
         app.router.add_get("/api/v1/quality", self.quality)
         app.router.add_get("/api/v1/candles", self.candles)
         app.router.add_get("/api/v1/footprint", self.footprint)
+        app.router.add_get("/api/v1/bars", self.bars)
         app.router.add_get("/openapi.yaml", self.openapi)
         return app
 
@@ -395,6 +396,10 @@ class ReadApi:
                     },
                     "footprint": {
                         "href": "/api/v1/footprint{?instrument,from,minutes}",
+                        "templated": True,
+                    },
+                    "bars": {
+                        "href": "/api/v1/bars{?instrument,tf,from,to,label}",
                         "templated": True,
                     },
                     "openapi": {"href": "/openapi.yaml"},
@@ -652,9 +657,7 @@ class ReadApi:
 
     @staticmethod
     def _secid_of(instrument: Instrument, repo: MarketDataRepository, day: str) -> str | None:
-        if not instrument.is_continuous:
-            return instrument.id
-        return reader.get_contract(repo, date.fromisoformat(day))
+        return reader.secid_of(instrument, repo, day)
 
     # ------------------------------------------------------------------ #
     # /footprint (этап B, G-3, G-6)
@@ -706,6 +709,76 @@ class ReadApi:
                         **{"from": iso(start - around), "to": iso(end + around)},
                     ),
                 },
+            }
+        )
+
+    # ------------------------------------------------------------------ #
+    # /bars (SPEC-0017)
+    # ------------------------------------------------------------------ #
+    async def bars(self, request: web.Request) -> web.Response:
+        instrument = self._instrument(request.query.get("instrument"))
+        bars_cfg = self._config.bars
+        tf = request.query.get("tf", "5m")
+        if tf not in bars_cfg.timeframes:
+            raise Problem(400, "BAD_PARAMS", f"tf: одно из {', '.join(bars_cfg.timeframes)}")
+        labels = _many(request, "label")
+        if unknown := [lb for lb in labels if lb not in cluster_bars.LABELS]:
+            raise Problem(400, "BAD_PARAMS", f"Неизвестная метка: {', '.join(unknown)}")
+        # SPEC-0017 G-7: лимиты окна — как у свечей того же таймфрейма.
+        start, end = self._window(request, CANDLE_LIMITS[tf])
+        name = instrument.storage_name
+        repo = self._repos[name]
+        now = self._now()
+
+        def read() -> list[dict[str, object]]:
+            if not repo.exists():  # SPEC-0016 G-1: базу не создаём
+                return []
+            return reader.get_cluster_bars(self._config, repo, name, start, end, tf, now)
+
+        rows = await self._run(self._heavy, read)
+        if labels:
+            rows = [row for row in rows if row["label"] in labels]
+        span = end - start
+        links: dict[str, object] = {
+            "self": {"href": str(request.rel_url)},
+            "previous": {
+                "href": str(
+                    request.rel_url.update_query({"from": iso(start - span), "to": iso(start)})
+                )
+            },
+        }
+        if end < now:  # пагинация окнами времени: следующее окно — только в прошлом
+            links["next"] = {
+                "href": str(request.rel_url.update_query({"from": iso(end), "to": iso(end + span)}))
+            }
+        minutes = cluster_bars.TF_MINUTES[tf]
+        return _hal(
+            {
+                "instrument": name,
+                "tf": tf,
+                "window": {"from": start, "to": end},
+                "classifier": {
+                    "version": bars_cfg.classifier_version,
+                    "level_step_ticks": bars_cfg.step_for(instrument.id),
+                    "min_body_levels": bars_cfg.min_body_levels,
+                    "super_min_gap_levels": bars_cfg.super_min_gap_levels,
+                    "poc_tie": bars_cfg.poc_tie,
+                },
+                "bars": [
+                    {
+                        **row,
+                        "_links": {
+                            "footprint": _href(
+                                "/api/v1/footprint",
+                                instrument=name,
+                                minutes=minutes,
+                                **{"from": iso(row["open_time"])},  # type: ignore[arg-type]
+                            )
+                        },
+                    }
+                    for row in rows
+                ],
+                "_links": links,
             }
         )
 

@@ -14,6 +14,7 @@ from datetime import UTC, date, datetime, timedelta
 import numpy as np
 import pandas as pd
 
+from cluster_source import cluster_bars as cb
 from cluster_source.config import AppConfig, Instrument
 from cluster_source.contracts import decided_ticker
 from cluster_source.database import IssTapeRepository, MarketDataRepository, SignalRepository
@@ -641,3 +642,113 @@ def get_window_quality(
         "marked": get_marked_runs(repo, start_time, end_time),
         **get_verdict_runs(repo, start_time, end_time),
     }
+
+
+# ---------------------------------------------------------------------- #
+# Кластерные бары (SPEC-0017)
+# ---------------------------------------------------------------------- #
+def secid_of(instrument: Instrument, repo: MarketDataRepository, day: str) -> str | None:
+    """Тикер биржи за UTC-день: у непрерывного фьючерса — решение ролла (SPEC-0014)."""
+    if not instrument.is_continuous:
+        return instrument.id
+    return get_contract(repo, date.fromisoformat(day))
+
+
+def get_cluster_bars(
+    config: AppConfig,
+    repo: MarketDataRepository,
+    ticker: str,
+    start_time: datetime,
+    end_time: datetime,
+    timeframe: str,
+    now: datetime,
+) -> list[dict[str, object]]:
+    """Закрытые кластерные бары с ``open_time`` в ``[start_time, end_time)`` (SPEC-0017).
+
+    Тики — :func:`load_ticks` (как у :func:`get_candles`, G-5); классификация —
+    :func:`cluster_bars.classify` (G-1); бар закрыт, когда ``open_time + tf +
+    batch.flush_interval_sec ≤ now`` (G-4). Записи — поля контракта бара
+    (``ClusterBar`` без ``_links``), ``open_time`` — aware UTC, по возрастанию.
+    """
+    instrument = _instrument_of(config, repo, ticker)
+    tick_size = float(instrument.tick_size)
+    bars_cfg = config.bars
+    step = bars_cfg.step_for(instrument.id)
+    params = bars_cfg.params
+    start = parse_utc(start_time.isoformat())
+    end = parse_utc(end_time.isoformat())
+    span = timedelta(minutes=cb.TF_MINUTES[timeframe])
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    read_from = epoch + ((start - epoch) // span) * span
+    read_to = epoch + -((epoch - end) // span) * span  # вверх до сетки
+    # SPEC-0017 G-4: только закрытые бары; последние сделки коллектор пишет пакетом.
+    closed_by = now - timedelta(seconds=config.batch.flush_interval_sec)
+    raw = [
+        bar
+        for bar in cb.build_footprints(
+            load_ticks(repo, read_from, read_to, ticker), timeframe, tick_size, step
+        )
+        if start <= bar.open_time < end and bar.open_time + span <= closed_by
+    ]
+    if not raw:
+        return []
+
+    first, last = raw[0].open_time, raw[-1].open_time + span
+    marks: dict[datetime, list[str]] = {}
+    degraded = get_degraded_minutes(repo, first, last)
+    for minute, reasons in zip(degraded["minute"], degraded["reasons"], strict=True):
+        marks[parse_utc(minute)] = [r for r in str(reasons).split(",") if r]
+    verdicts = get_minute_verdicts(repo, first, last)
+    gaps = (
+        set()
+        if verdicts.empty
+        else {parse_utc(m) for m in verdicts.loc[verdicts["status"] == "GAP", "minute"]}
+    )
+    days = repo.day_verdicts()
+    final_days = set(days.loc[days["status"] == "FINAL", "trade_date"]) if not days.empty else set()
+    verified = get_verified_until(repo)
+    verified = None if verified is None else parse_utc(verified.isoformat())
+    # SPEC-0017 G-6: версия правил и шаг уровней — в каждом баре.
+    level_step = round(step * tick_size, 10)
+    secids: dict[str, str | None] = {}
+
+    out: list[dict[str, object]] = []
+    for bar in raw:
+        day = bar.open_time.strftime("%Y-%m-%d")
+        if day not in secids:
+            secids[day] = secid_of(instrument, repo, day)
+        q = cb.bar_quality(bar.open_time, timeframe, marks, gaps, final_days, verified)
+        # SPEC-0017 G-1, G-3: одна функция классификации; неполные минуты — NONE.
+        c = cb.classify(bar.footprint, params, quality_ok=q.quality == cb.QUALITY_OK)
+        out.append(
+            {
+                "instrument": ticker,
+                "secid": secids[day],
+                "timeframe": timeframe,
+                "open_time": bar.open_time,
+                "revision": q.revision,
+                "quality": q.quality,
+                "quality_reasons": q.reasons,
+                "classifier_version": bars_cfg.classifier_version,
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+                "volume": bar.volume,
+                "delta": bar.delta,
+                "level_step": level_step,
+                "poc_price": None if c.poc_k is None else round(c.poc_k * level_step, 10),
+                "poc_body_pos": c.poc_body_pos,
+                "poc_bar_pos": c.poc_bar_pos,
+                "label": c.label,
+                "kind": c.kind,
+                "direction": c.direction,
+                "grade": c.grade,
+                "none_reason": c.none_reason,
+                "gap_levels": c.gap_levels,
+                "super": c.super,
+                "delta_effect": c.delta_effect,
+                "delta_peak_pos": c.delta_peak_pos,
+            }
+        )
+    return out

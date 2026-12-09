@@ -12,6 +12,8 @@ from typing import Any
 
 import yaml
 
+from cluster_source.cluster_bars import POC_TIE_RULES, TF_MINUTES, BarParams
+
 #: Буквенные коды месяцев экспирации фьючерсов MOEX (F = январь … Z = декабрь).
 FUTURES_MONTH_CODES = "FGHJKMNQUVXZ"
 
@@ -216,6 +218,73 @@ class ApiConfig:
 
 
 @dataclass(frozen=True)
+class BarsConfig:
+    """Кластерные бары и классификатор (SPEC-0017). Любая правка правил или
+    параметров, кроме ``timeframes``, — новая ``classifier_version`` (G-6)."""
+
+    classifier_version: str = "bars-v1"
+    timeframes: tuple[str, ...] = ("5m", "15m", "1h")
+    level_step_ticks: int = 1
+    #: Шаг уровней по ``id`` инструмента из ``tickers`` (важнее ``level_step_ticks``).
+    level_step_ticks_by_instrument: dict[str, int] = field(default_factory=dict)
+    min_body_levels: int = 1
+    super_min_gap_levels: int = 1
+    poc_tie: str = "nearest_to_body"
+
+    def step_for(self, instrument_id: str) -> int:
+        """Шаг уровней инструмента в тиках."""
+        return self.level_step_ticks_by_instrument.get(instrument_id, self.level_step_ticks)
+
+    @property
+    def params(self) -> BarParams:
+        return BarParams(
+            min_body_levels=self.min_body_levels,
+            super_min_gap_levels=self.super_min_gap_levels,
+            poc_tie=self.poc_tie,
+        )
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> BarsConfig:
+        version = str(raw.get("classifier_version", "bars-v1")).strip()
+        if not version:
+            raise ValueError("bars.classifier_version: пустая версия")
+        timeframes = tuple(str(tf) for tf in raw.get("timeframes", ("5m", "15m", "1h")))
+        if not timeframes:
+            raise ValueError("bars.timeframes: нужен хотя бы один таймфрейм")
+        if unknown := [tf for tf in timeframes if tf not in TF_MINUTES]:
+            raise ValueError(
+                f"bars.timeframes: {', '.join(unknown)} — допустимы {', '.join(TF_MINUTES)}"
+            )
+        step = int(raw.get("level_step_ticks", 1))
+        by_instrument = {
+            str(k): int(v) for k, v in (raw.get("level_step_ticks_by_instrument") or {}).items()
+        }
+        for where, value in [("level_step_ticks", step)] + [
+            (f"level_step_ticks_by_instrument.{k}", v) for k, v in by_instrument.items()
+        ]:
+            if value < 1:
+                raise ValueError(f"bars.{where}: {value} — шаг уровней не меньше 1 тика")
+        min_body = int(raw.get("min_body_levels", 1))
+        if min_body < 1:
+            raise ValueError(f"bars.min_body_levels: {min_body} — не меньше 1")
+        min_gap = int(raw.get("super_min_gap_levels", 1))
+        if min_gap < 0:
+            raise ValueError(f"bars.super_min_gap_levels: {min_gap} — не меньше 0")
+        poc_tie = str(raw.get("poc_tie", "nearest_to_body"))
+        if poc_tie not in POC_TIE_RULES:
+            raise ValueError(f"bars.poc_tie: {poc_tie!r} — допустимо {', '.join(POC_TIE_RULES)}")
+        return cls(
+            classifier_version=version,
+            timeframes=timeframes,
+            level_step_ticks=step,
+            level_step_ticks_by_instrument=by_instrument,
+            min_body_levels=min_body,
+            super_min_gap_levels=min_gap,
+            poc_tie=poc_tie,
+        )
+
+
+@dataclass(frozen=True)
 class RedisConfig:
     """Redis робота для событий ClusterSource (SPEC-0008). Пароль — только из
     переменной окружения ``CLUSTER_SOURCE_REDIS_PASSWORD``."""
@@ -341,6 +410,8 @@ class AppConfig:
     log: LogConfig = field(default_factory=LogConfig)
     #: SPEC-0016: локальный REST API только для чтения (по умолчанию выключен).
     api: ApiConfig = field(default_factory=ApiConfig)
+    #: SPEC-0017: кластерные бары и классификатор.
+    bars: BarsConfig = field(default_factory=BarsConfig)
 
     def contracts_of(self, instrument: Instrument) -> int:
         """Число хранимых контрактов актива (SPEC-0014)."""
@@ -393,6 +464,13 @@ class AppConfig:
         if retention_days < 1:
             raise ValueError(f"log.retention_days должен быть ≥ 1, задано {retention_days}")
 
+        bars = BarsConfig.from_raw(raw.get("bars", {}) or {})
+        known_ids = {i.id for i in instruments}
+        if unknown_ids := sorted(set(bars.level_step_ticks_by_instrument) - known_ids):
+            raise ValueError(
+                f"bars.level_step_ticks_by_instrument: нет в tickers — {', '.join(unknown_ids)}"
+            )
+
         return cls(
             token=token_value,
             data_dir=Path(raw.get("data_dir", "data")),
@@ -415,6 +493,7 @@ class AppConfig:
             futures_contracts=futures_contracts,
             log=LogConfig(dir=Path(str(log_raw.get("dir", "logs"))), retention_days=retention_days),
             api=ApiConfig.from_raw(raw.get("api", {}) or {}),
+            bars=bars,
         )
 
     @property

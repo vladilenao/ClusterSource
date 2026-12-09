@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from cluster_source.config import AppConfig, InstrumentType
 
 SAMPLE = """
@@ -87,3 +89,38 @@ def test_parse_direction() -> None:
     assert parse_direction(0) == Direction.UNKNOWN
     assert parse_direction("") == Direction.UNKNOWN
     assert parse_direction(None) == Direction.UNKNOWN
+
+
+def test_bars_config(tmp_path: Path) -> None:
+    """SPEC-0017 (A-12): секция bars — значения по умолчанию, шаг уровней по инструменту,
+    ошибки конфигурации."""
+    path = tmp_path / "config.yaml"
+    path.write_text(SAMPLE, encoding="utf-8")
+    bars = AppConfig.from_yaml(path).bars
+    assert (bars.classifier_version, bars.timeframes, bars.level_step_ticks) == (
+        "bars-v1", ("5m", "15m", "1h"), 1)  # fmt: skip
+    assert (bars.min_body_levels, bars.super_min_gap_levels, bars.poc_tie) == (
+        1, 1, "nearest_to_body")  # fmt: skip
+    path.write_text(
+        SAMPLE + "bars:\n  classifier_version: bars-v1-si5\n  timeframes: [1m, 5m]\n"
+        "  level_step_ticks_by_instrument: {Si: 5}\n  super_min_gap_levels: 2\n",
+        encoding="utf-8",
+    )
+    bars = AppConfig.from_yaml(path).bars
+    assert bars.classifier_version == "bars-v1-si5" and bars.timeframes == ("1m", "5m")
+    assert (bars.step_for("Si"), bars.step_for("SRZ6")) == (5, 1)
+    assert bars.params.super_min_gap_levels == 2
+    for bad in (
+        "timeframes: [2m]",
+        "timeframes: []",
+        "level_step_ticks: 0",
+        "level_step_ticks_by_instrument: {GAZP: 2}",
+        "level_step_ticks_by_instrument: {Si: 0}",
+        "min_body_levels: 0",
+        "super_min_gap_levels: -1",
+        "poc_tie: lowest",
+        "classifier_version: ''",
+    ):
+        path.write_text(SAMPLE + f"bars:\n  {bad}\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="bars"):
+            AppConfig.from_yaml(path)

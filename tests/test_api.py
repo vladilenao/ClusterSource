@@ -27,7 +27,7 @@ from test_signals import SBER, SI, T0, candidate, make_engine
 from cluster_source import api as api_mod
 from cluster_source import reader
 from cluster_source.api import ReadApi, start_api
-from cluster_source.config import ApiConfig, AppConfig, SignalsConfig
+from cluster_source.config import ApiConfig, AppConfig, BarsConfig, SignalsConfig
 from cluster_source.database import MarketDataRepository, SignalRepository
 
 UTC = UTC
@@ -79,7 +79,12 @@ def tick_row(moment: datetime, price: float, volume: int, direction: str,
 @pytest.fixture
 def cfg(tmp_path: Path) -> AppConfig:
     config = make_config(tmp_path, [SBER, SI])
-    return replace(config, signals=SignalsConfig(enabled=True), api=ApiConfig(enabled=True))
+    return replace(
+        config,
+        signals=SignalsConfig(enabled=True),
+        api=ApiConfig(enabled=True),
+        bars=BarsConfig(timeframes=("5m", "1h")),
+    )
 
 
 class Env:
@@ -626,6 +631,71 @@ async def test_api_footprint_matches_candle(env: tuple[Env, Any]) -> None:
     for params in ({"from": (start + timedelta(seconds=30)).isoformat()}, {}):
         status, err = await get(client, "/api/v1/footprint", instrument="SBER", **params)
         assert (status, err["code"]) == (400, "BAD_PARAMS")
+
+
+# --------------------------------------------------------------------------- #
+# Кластерные бары (SPEC-0017)
+# --------------------------------------------------------------------------- #
+async def test_api_bars(env: tuple[Env, Any]) -> None:
+    """SPEC-0017 G-6, G-7 (A-11): /bars — закрытые бары окна по контракту, параметры
+    классификатора, фильтр метки, ссылки previous/next, ссылка на footprint бара."""
+    state, client = env
+    repo = state.repos["SBER"]
+    t = T0.replace(minute=30, second=0)
+    s = timedelta(seconds=10)
+    repo.insert_ticks([tick_row(t, 300.05, 2, "BUY"), tick_row(t + s, 300.00, 40, "SELL"),
+                       tick_row(t + 2 * s, 300.12, 3, "BUY"),
+                       tick_row(t + timedelta(minutes=5), 300.20, 5, "SELL"),
+                       tick_row(t + timedelta(minutes=6), 300.15, 6, "SELL")])  # fmt: skip
+    window = {"from": t.isoformat(), "to": (t + timedelta(minutes=10)).isoformat()}
+    status, body = await get(client, "/api/v1/bars", instrument="SBER", tf="5m", **window)
+    assert status == 200
+    check(body, "Bars")
+    assert body["classifier"] == {"version": "bars-v1", "level_step_ticks": 1,
+                                  "min_body_levels": 1, "super_min_gap_levels": 1,
+                                  "poc_tie": "nearest_to_body"}  # fmt: skip
+    first, second = body["bars"]
+    assert first["open_time"] == api_mod.iso(t) and first["timeframe"] == "5m"
+    assert (first["label"], first["kind"], first["direction"], first["grade"]) == (
+        "DU1", "D", "U", 1)  # fmt: skip
+    assert (first["gap_levels"], first["super"], first["poc_price"]) == (4, True, 300.0)
+    assert (first["quality"], first["revision"], first["secid"]) == ("ok", "preliminary", "SBER")
+    assert first["_links"]["footprint"]["href"].startswith("/api/v1/footprint?instrument=SBER")
+    assert second["label"] == "SD2"
+    links = body["_links"]
+    assert {"self", "previous", "next"} <= set(links)
+    assert links["previous"]["href"].endswith(
+        f"from={api_mod.iso(t - timedelta(minutes=10))}&to={api_mod.iso(t)}")  # fmt: skip
+    after = t + timedelta(minutes=10)
+    assert links["next"]["href"].endswith(
+        f"from={api_mod.iso(after)}&to={api_mod.iso(after + timedelta(minutes=10))}")  # fmt: skip
+
+    _, only = await get(client, "/api/v1/bars", instrument="SBER", tf="5m", label="SD2,SD1",
+                        **window)  # fmt: skip
+    check(only, "Bars")
+    assert [b["label"] for b in only["bars"]] == ["SD2"]
+    _, latest = await get(client, "/api/v1/bars", instrument="SBER")  # последние сутки
+    check(latest, "Bars")
+    assert "next" not in latest["_links"] and len(latest["bars"]) == 2
+    _, empty = await get(client, "/api/v1/bars", instrument="Si_CONTINUOUS", tf="1h")
+    check(empty, "Bars")
+    assert empty["bars"] == []
+
+
+async def test_api_bars_params(env: tuple[Env, Any]) -> None:
+    """SPEC-0017 G-7 (A-11): tf вне bars.timeframes, неизвестная метка, нет инструмента —
+    ошибки; окно больше лимита таймфрейма — WINDOW_TOO_LARGE."""
+    _, client = env
+    to = T0.isoformat()
+    for params in ({"instrument": "SBER", "tf": "1m"}, {"instrument": "SBER", "label": "XX1"},
+                   {"tf": "5m"}):  # fmt: skip
+        status, err = await get(client, "/api/v1/bars", **params)
+        assert (status, err["code"]) == (400, "BAD_PARAMS"), params
+    status, err = await get(client, "/api/v1/bars", instrument="GAZP")
+    assert (status, err["code"]) == (404, "UNKNOWN_INSTRUMENT")
+    status, err = await get(client, "/api/v1/bars", instrument="SBER", tf="5m",
+                            **{"from": (T0 - timedelta(days=8)).isoformat(), "to": to})  # fmt: skip
+    assert (status, err["code"]) == (400, "WINDOW_TOO_LARGE")
 
 
 # --------------------------------------------------------------------------- #

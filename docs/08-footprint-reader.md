@@ -187,6 +187,26 @@ Redis Stream `cluster.events`, а функции ниже — для анали�
 | `get_quality_intervals(repo, start, end)` | Интервалы состояния `DEGRADED` из журнала `quality_events` (состояние на начало окна — по последнему переходу до него; `to = None` — активно) |
 | `query_signals` / `count_signals` | Сигналы окна по фильтрам страницей по ключу (`window_to`, `signal_id`), новые сверху, и счётчики по статусу и причине |
 
+## 8.3.3. Кластерные бары ([SPEC-0017](specs/0017-cluster-bars.md))
+
+`reader.get_cluster_bars(config, repo, ticker, start, end, timeframe, now)` —
+закрытые бары с `open_time ∈ [start, end)` на тех же тиках `load_ticks`, что
+и `get_candles` (OHLCV и дельта бара равны свече). Бар закрыт, когда
+`open_time + tf + batch.flush_interval_sec ≤ now`. Сетка — UTC от эпохи, как
+свечи робота.
+
+Чистый модуль `cluster_bars` (без ввода-вывода) — один код для API, потока
+`cluster.bars` (SPEC-0018) и пересчёта истории:
+
+| Функция | Что делает |
+|---------|------------|
+| `build_footprints(ticks, tf, tick_size, level_step_ticks)` | Бары из тиков: OHLCV в ценах по шагу инструмента и footprint в номерах уровней `floor(round(цена / шаг цены) / шаг уровней)`; объём уровня — покупки + продажи (сделки без стороны — только в OHLCV) |
+| `classify(footprint, params, quality_ok)` | Метка `DU1…SD3` / `NONE` с причиной, POC и его положение в теле и баре, дырка, супер-бар, эффект и место дельты; все сравнения — по целым уровням |
+| `bar_quality(open_time, tf, marks, gap_minutes, final_days, verified_until)` | `quality` (`ok` / `degraded` — отметки SPEC-0004 / `gap` — минуты `GAP`; день `FINAL` — всегда `ok`) и `revision` (`final` — бар сверен с лентой или день `FINAL`) |
+
+Бар с `quality` не `ok` получает `NONE` (`none_reason = quality`); OHLCV, POC
+и место дельты остаются.
+
 ## 8.4. Конкурентный доступ
 
 Чтение безопасно во время работы коллектора: SQLite в режиме WAL позволяет

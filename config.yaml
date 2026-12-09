@@ -52,6 +52,17 @@ history_check_days: 32
 # separately (0 = none, otherwise >= 2); per-ticker `contracts` overrides it.
 futures_contracts: 2
 
+# SPEC-0017: кластерные бары (GET /api/v1/bars). Любая правка правил или параметров,
+# кроме timeframes, — новая classifier_version.
+bars:
+  classifier_version: bars-v1
+  timeframes: [5m, 15m, 1h]        # из 1m, 5m, 15m, 1h
+  level_step_ticks: 1              # шаг уровней в тиках инструмента
+  level_step_ticks_by_instrument: {}   # например {Si: 5}; ключ — id из tickers
+  min_body_levels: 1               # тело меньше — доджи, метка NONE
+  super_min_gap_levels: 1          # минимальная дырка супер-бара
+  poc_tie: nearest_to_body
+
 # List of instruments to monitor
 tickers:
   # --- Акции базы индекса РТС/IMOEX (обыкновенные, секции TQBR) ---

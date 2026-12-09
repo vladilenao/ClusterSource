@@ -141,6 +141,20 @@
         "port": {"type": "integer", "minimum": 1, "maximum": 65535, "default": 8103, "description": "Порт на 127.0.0.1."}
       }
     },
+    "bars": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Кластерные бары и классификатор, SPEC-0017. Любая правка правил или параметров, кроме timeframes, — новая classifier_version.",
+      "properties": {
+        "classifier_version": {"type": "string", "minLength": 1, "default": "bars-v1", "description": "Версия правил; в каждом баре."},
+        "timeframes": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": ["1m", "5m", "15m", "1h"]}, "default": ["5m", "15m", "1h"], "description": "Таймфреймы GET /api/v1/bars."},
+        "level_step_ticks": {"type": "integer", "minimum": 1, "default": 1, "description": "Шаг уровней в тиках инструмента."},
+        "level_step_ticks_by_instrument": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}, "default": {}, "description": "Шаг уровней по id из tickers."},
+        "min_body_levels": {"type": "integer", "minimum": 1, "default": 1, "description": "Тело меньше — доджи, метка NONE."},
+        "super_min_gap_levels": {"type": "integer", "minimum": 0, "default": 1, "description": "Минимальная дырка супер-бара."},
+        "poc_tie": {"type": "string", "enum": ["nearest_to_body"], "default": "nearest_to_body", "description": "Правило ничьей POC."}
+      }
+    },
     "keep_awake": {
       "type": "boolean",
       "default": true,

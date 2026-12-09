@@ -1,6 +1,6 @@
 # SPEC-0017: Кластерные бары
 
-**Статус:** Черновик · **Обновлено:** 2026-12-10 · **Зависит от:** SPEC-0001, 0004, 0005, 0006, 0014, 0016
+**Статус:** В работе · согласовано 2026-12-10 · **Обновлено:** 2026-12-10 · **Зависит от:** SPEC-0001, 0004, 0005, 0006, 0014, 0016
 
 ## Зачем
 
@@ -362,9 +362,10 @@ super_min_gap_levels`. POC вплотную к телу (`gap_levels = 0`) — �
 
 - Модуль `src/cluster_source/cluster_bars.py` (без SDK и ввода-вывода):
   `BarParams`, `Footprint` (уровни `k → (покупки, продажи)`, `open_k`,
-  `close_k`, `high_k`, `low_k`, дельта), `classify(footprint, params,
+  `close_k`, `high_k`, `low_k`), `classify(footprint, params,
   quality_ok) → BarClass`, `build_footprints(ticks, tf, tick_size,
-  level_step_ticks)` — бары из таблицы тиков.
+  level_step_ticks)` — бары из таблицы тиков, `bar_quality(open_time, tf,
+  marks, gap_minutes, final_days, verified_until)` — качество и ревизия.
 - `reader.get_cluster_bars(config, repo, ticker, start, end, tf, now)` —
   тики (`load_ticks`), отметки минут (`get_degraded_minutes`), вердикты
   минут и дней, `verified_until`; новых методов репозиториев не нужно, SQL
@@ -403,12 +404,12 @@ footprint), `tests/test_api.py` (эндпоинт, контракт).
 | A-2 | Доджи, POC ровно посередине тела, бар без сторонних сделок — `NONE` с причиной (G-2) | `test_doji`, `test_poc_middle`, `test_no_levels` |
 | A-3 | Дырка и супер-бар: вплотную — сила 1 без супер, дырка ≥ порога — супер; у силы 2/3 дырки нет | `test_gap_and_super` |
 | A-4 | Ничья POC: ближе к телу, затем к середине, симметричная — `NONE` (`poc_tie`) | `test_poc_tie` |
-| A-5 | Эффект дельты для D и S, бычьих и медвежьих, дельта 0; место дельты и ничья по модулю | `test_delta_effect`, `test_delta_peak_pos` |
+| A-5 | Эффект дельты для D и S, бычьих и медвежьих, дельта 0; место дельты и ничья по модулю | `test_delta_effect`, `test_delta_effect_zero_and_none`, `test_delta_peak_pos` |
 | A-6 | Шаг уровней > 1 тика: уровни, тело и метка по укрупнённым уровням | `test_level_step` |
-| A-7 | Неполная минута: `degraded` / `gap` → `NONE`, поля измерения остаются; день `FINAL` — `ok` (G-3) | `test_quality_marks`, `test_quality_final_day` |
-| A-8 | Ревизия `final` по `verified_until` и по дню `FINAL` | `test_revision` |
-| A-9 | Сетка UTC = свечи `/candles`; OHLCV и дельта бара = свеча того же окна; незакрытый бар не выдаётся (G-4, G-5) | `test_bars_match_candles`, `test_open_bar_excluded` |
-| A-10 | `classify` — та же функция для тиков из SQLite и Parquet: один день из обоих хранилищ даёт одинаковые бары (G-1) | `test_same_bars_hot_and_cold` |
+| A-7 | Неполная минута: `degraded` / `gap` → `NONE`, поля измерения остаются; день `FINAL` — `ok` (G-3) | `test_bar_quality_rules`, `test_quality_marks`, `test_quality_final_day` |
+| A-8 | Ревизия `final` по `verified_until` и по дню `FINAL` | `test_bar_quality_rules`, `test_quality_final_day` |
+| A-9 | Сетка UTC = свечи `/candles`; OHLCV и дельта бара = свеча того же окна; незакрытый бар не выдаётся (G-4, G-5) | `test_build_grid_utc_epoch`, `test_bars_match_candles`, `test_open_bar_excluded` |
+| A-10 | `classify` — чистая функция; один день из SQLite и из Parquet даёт одинаковые бары (G-1) | `test_classify_is_pure`, `test_same_bars_hot_and_cold` |
 | A-11 | `/bars`: фильтр метки, окно и лимиты, `tf` вне конфига — `400`, ссылки `previous`/`next`, ответ по OpenAPI (G-7) | `test_api.py::test_api_bars`, `test_api_bars_params` |
 | A-12 | Секция `bars:`: значения по умолчанию, шаг по инструменту, ошибки конфигурации | `test_config.py::test_bars_config` |
 
@@ -423,31 +424,42 @@ footprint), `tests/test_api.py` (эндпоинт, контракт).
 
 ## Открытые вопросы
 
-- [ ] **1. SU3 и SD3** выведены по симметрии с DU3 и DD3 (POC в теле ближе
-  к Close) — подтвердить по учебнику.
-- [ ] **2. Ключ бара без `uid`.** ClusterSource не хранит `instrument_uid`
-  T-Invest (тики, решения ролла и `cluster.events` — по тикеру). Предлагаю
-  ключ `instrument` + `secid` + `timeframe` + `open_time`: робот уже
-  сопоставляет `cluster.events` по `secid` (`src/clusters/store.py`). Если
-  `uid` нужен в КБ3 — хаб знает его на подписке, добавим в SPEC-0018.
-- [ ] **3. Дополнительные поля** `poc_bar_pos` (условие серии «POC в нижней
-  половине бара» без смешения POC ClusterSource с High/Low брокера),
-  `none_reason` (почему `NONE` — для UI и трассы робота), `quality_reasons`,
-  `instrument` — оставить?
-- [ ] **4. Дырка — расстояние, а не «пустые уровни».** Читаю «пустые уровни
-  между POC и телом» как уровни между ними (`|poc_k − край| − 1`): в хвосте
-  цена проходит каждый уровень, поэтому уровней совсем без объёма почти не
-  бывает, и супер-баров при буквальном чтении не было бы. Подтвердить.
-- [ ] **5. Шаг уровней по инструментам.** По умолчанию 1 тик для всех;
-  уточнить по терминалу, где строились скриншоты урока, и проверить в КБ2.
-  Смена шага — новая `classifier_version`.
-- [ ] **6. Качество.** Предлагаю: любая отметка SPEC-0004 в минутах бара и
-  минуты `GAP` → `NONE`; вердикт дня `FINAL` снимает это (данные перекачаны
-  и сверены). `ARCHIVE_CONSISTENT` и `MISMATCH` не снимают.
-- [ ] **7. Ничья POC** — правило выше (ближе к телу → к середине → `NONE`):
-  при ничьей выбирается более слабая метка.
+Согласованы 2026-12-10 с решениями по умолчанию (журнал решений). Остаются
+проверки, а не решения:
+
+- [ ] **SU3 и SD3** выведены по симметрии с DU3 и DD3 (POC в теле ближе к
+  Close) — владелица подтверждает по учебнику. Если учебник скажет иначе —
+  правка правил и `bars-v2`.
+- [ ] **Шаг уровней по инструментам** — 1 тик для всех, пока трейдер не
+  проверит метки на экране «Кластеры» (КБ2); отдельный шаг —
+  `bars.level_step_ticks_by_instrument` и новая `classifier_version`.
 
 ## Журнал решений
+
+- **2026-12-10** — Реализовано: `cluster_bars.py` (`classify`,
+  `build_footprints`, `bar_quality`), `reader.get_cluster_bars`,
+  `BarsConfig` (секция `bars:`), `GET /api/v1/bars`, схемы `ClusterBar` /
+  `Bars` в OpenAPI; 41 тест приёмки (`test_cluster_bars.py`,
+  `test_api.py`, `test_config.py`). Статус «Готово» — после проверки меток
+  трейдером на 20–30 барах в UI (КБ2).
+  Живая проверка (только чтение, данные прода, шаг 1 тик): SBER 5m за 7
+  дней — 1 233 бара за 1,7 с, 1h за 31 день — 474 бара за 3,9 с; Si 5m —
+  1 231 бар за 2,5 с, 1h — 470 за 5,7 с. Метки распределены по всем 12;
+  `NONE` — 5–9 % (в основном доджи), `quality` не `ok` — 0,2–1 %.
+  **Супер-баров много:** 29–36 % баров 5m и 49–51 % баров 1h — при шаге 1
+  тик и `super_min_gap_levels: 1` почти любая сила 1 с хвостом в 2+ уровня
+  супер. Порог и шаг уровней — проверить в КБ2.
+- **2026-12-10** — Согласовано владелицей без правок, открытые вопросы
+  закрыты вариантами по умолчанию: (1) SU3/SD3 — по симметрии, до
+  подтверждения по учебнику; (2) ключ бара — `instrument` + `secid` +
+  `timeframe` + `open_time`, без `uid` (робот сопоставляет по `secid`, как
+  `cluster.events`; `uid` при необходимости — в SPEC-0018); (3) поля сверх
+  спецификации стратегии `poc_bar_pos`, `none_reason`, `quality_reasons`,
+  `instrument` остаются; (4) дырка — расстояние в уровнях между POC и
+  краем тела; (5) шаг уровней — 1 тик, уточняется в КБ2; (6) качество —
+  любая отметка SPEC-0004 и минуты `GAP` дают `NONE`, вердикт дня `FINAL`
+  снимает это, `ARCHIVE_CONSISTENT` / `MISMATCH` — нет; (7) ничья POC —
+  ближе к телу, затем к середине тела, симметричная — `NONE`.
 
 - **2026-12-10** — Черновик. Сетка баров — UTC от эпохи, как
   `CandleScheduler._floor` робота и `/candles` (для `1m`…`1h` совпадает с
