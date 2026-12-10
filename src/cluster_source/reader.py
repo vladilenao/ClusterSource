@@ -701,7 +701,7 @@ def get_cluster_bars_multi(
     instrument = _instrument_of(config, repo, ticker)
     tick_size = float(instrument.tick_size)
     bars_cfg = config.bars
-    step = bars_cfg.step_for(instrument.id)
+    step = bars_cfg.step_of(instrument)  # SPEC-0019 G-2: шаг актива у хранилища контракта
     params = bars_cfg.params
     epoch = datetime(1970, 1, 1, tzinfo=UTC)
     # SPEC-0017 G-4: только закрытые бары; последние сделки коллектор пишет пакетом.

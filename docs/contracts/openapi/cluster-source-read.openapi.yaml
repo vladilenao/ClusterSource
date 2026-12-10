@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ClusterSource — REST API только для чтения
-  version: "1.1.0"
+  version: "1.2.0"
   description: |
     Локальный API для раздела «Кластеры» UI (SPEC-0016). Только `GET`/`HEAD`,
     только `127.0.0.1`, ключ — `Authorization: Bearer` (переменная окружения
@@ -12,6 +12,9 @@ info:
     * `instrument` — ключ хранения ClusterSource (`SBER`, `Si_CONTINUOUS`), как
       поле `ticker` в `cluster.events`; `secid` — тикер биржи (у непрерывного
       фьючерса меняется при ролле).
+    * 1.2.0 (SPEC-0019, только добавления): `instrument` принимает и ключ
+      хранилища контракта фьючерса (`SiH7`) — бары, свечи, footprint, качество
+      конкретного контракта; список хранилищ — `/instruments?kind=contracts`.
     * Ответы — `application/hal+json`: поля ресурса и `_links`; клиент берёт
       адреса соседних страниц и связанных ресурсов из `_links`.
     * Ошибки — `application/problem+json` (RFC 9457) с полем `code`.
@@ -57,12 +60,20 @@ paths:
   /api/v1/instruments:
     get:
       tags: [Лента и качество]
-      summary: Инструменты конфигурации с состоянием данных и детекторов
+      summary: Инструменты с состоянием данных и детекторов
       description: >-
-        Только инструменты config.yaml (без хранилищ контрактов SPEC-0014): активный
+        По умолчанию — только инструменты config.yaml (`kind=config`): активный
         контракт на сегодня, текущее состояние данных (SPEC-0004), окно норм
-        (SPEC-0006/0008), включены ли детекторы сигналов.
+        (SPEC-0006/0008), включены ли детекторы сигналов. `kind=contracts` —
+        хранилища контрактов фьючерсов SPEC-0014 (актив `underlying`, окно
+        `window`), `kind=all` — все (SPEC-0019 G-7). У каждой строки — `data_from`,
+        первый UTC-день с данными.
       operationId: getInstruments
+      parameters:
+        - name: kind
+          in: query
+          description: "`config` (по умолчанию), `contracts` или `all`."
+          schema: {type: string, enum: [config, contracts, all], default: config}
       responses:
         "200":
           description: Инструменты.
@@ -220,6 +231,9 @@ paths:
         (`quality` не `ok`) — метка `NONE`. Бары без сделок и незакрытые не выдаются.
         Окно — по `open_time`; лимит: 1m — 2 дня, 5m — 7 дней, 15m и 1h — 31 день; по
         умолчанию — последние сутки. Длинный период — по `_links.next` / `_links.previous`.
+        По ключу хранилища контракта (`SiH7`, SPEC-0019) — бары этого контракта за
+        все дни его окна, с шагом уровней актива, своими качеством и сверкой;
+        `instrument` = `secid` = тикер контракта, `uid` — его.
       operationId: getBars
       parameters:
         - {$ref: "#/components/parameters/Instrument"}
@@ -260,7 +274,9 @@ components:
       name: instrument
       in: query
       required: true
-      description: Ключ хранения (`SBER`, `Si_CONTINUOUS`).
+      description: >-
+        Ключ хранения (`SBER`, `Si_CONTINUOUS`) или хранилища контракта фьючерса
+        (`SiH7`, SPEC-0019) — список в `/instruments?kind=contracts`.
       schema: {type: string}
     From:
       name: from
@@ -376,7 +392,7 @@ components:
         lot_size: {type: integer}
         secid:
           type: [string, "null"]
-          description: Тикер биржи сегодня; у непрерывного фьючерса — контракт из решения ролла (null — решения нет).
+          description: Тикер биржи сегодня; у непрерывного фьючерса — контракт из решения ролла (null — решения нет); у хранилища контракта — его тикер.
         contract:
           description: Только у непрерывных фьючерсов — решение ролла на сегодня (SPEC-0014).
           oneOf:
@@ -407,7 +423,31 @@ components:
             enabled: {type: boolean}
             reason:
               type: [string, "null"]
-              enum: [signals_disabled, norms_pending, baseline_short, norms_failed, null]
+              enum: [signals_disabled, norms_pending, baseline_short, norms_failed,
+                     contract_storage, null]
+              description: "`contract_storage` — хранилище контракта: сигналов по нему нет (SPEC-0014)."
+        data_from:
+          type: [string, "null"]
+          format: date
+          description: >-
+            Первый UTC-день, за который у хранилища есть сделки (Parquet или SQLite);
+            null — данных нет (SPEC-0019 G-7). Раньше этого дня баров нет.
+        underlying:
+          type: [string, "null"]
+          description: У хранилища контракта — `id` актива (`Si`), иначе null.
+        window:
+          description: >-
+            У хранилища контракта — окно SPEC-0014: дни, когда контракт среди N
+            ближайших (сделки этих дней собираются), `to` — последний день торгов;
+            иначе null.
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [from, to]
+              additionalProperties: false
+              properties:
+                from: {type: string, format: date}
+                to: {type: string, format: date}
         _links: {$ref: "#/components/schemas/Links"}
 
     InstrumentList:

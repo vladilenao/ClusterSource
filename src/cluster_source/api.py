@@ -28,7 +28,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
@@ -50,7 +50,14 @@ T = TypeVar("T")
 TOKEN_ENV = "CLUSTER_SOURCE_API_TOKEN"
 HOST = "127.0.0.1"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-API_VERSION = "1.0.0"
+API_VERSION = "1.2.0"
+#: SPEC-0019 G-7: ``GET /api/v1/instruments?kind=…``.
+KIND_CONFIG = "config"
+KIND_CONTRACTS = "contracts"
+KIND_ALL = "all"
+INSTRUMENT_KINDS = (KIND_CONFIG, KIND_CONTRACTS, KIND_ALL)
+#: Причина «детекторы выключены» у хранилища контракта (сигналов нет, SPEC-0014).
+DETECTORS_CONTRACT_STORAGE = "contract_storage"
 HAL_JSON = "application/hal+json"
 PROBLEM_JSON = "application/problem+json"
 CONTRACT_PATH = (
@@ -250,11 +257,13 @@ class ReadApi:
         if not token:
             raise ValueError("ключ API пуст")
         self._config = config
-        #: Только инструменты config.yaml — без хранилищ контрактов SPEC-0014.
+        #: Инструменты config.yaml — список ``/instruments`` по умолчанию и ``/quality``.
         self._instruments: dict[str, Instrument] = {
             i.storage_name: i for i in config.instruments if i.storage_name in repos
         }
-        self._repos = repos
+        #: SPEC-0019 G-1: хранилища контрактов SPEC-0014 (:meth:`set_storages`).
+        self._storages: dict[str, Instrument] = {}
+        self._repos: dict[str, MarketDataRepository] = dict(repos)
         self._signal_repo = signal_repo
         self._detector_status = detector_status
         self._token = token.encode()
@@ -267,6 +276,23 @@ class ReadApi:
     def invalidate_baseline(self) -> None:
         """Окно норм меняется только после ночного обслуживания: сбросить кэш."""
         self._baseline.clear()
+
+    def set_storages(
+        self, storages: Iterable[Instrument], repos: Mapping[str, MarketDataRepository]
+    ) -> None:
+        """SPEC-0019 G-1: хранилища контрактов — ключи ``instrument`` эндпоинтов чтения.
+
+        Вызывается при каждом определении хранилищ (старт, ночь, повтор G-8);
+        базы не создаются — ``repos`` уже открыты процессом сбора.
+        """
+        found = {
+            i.storage_name: i
+            for i in storages
+            if i.storage_name in repos and i.storage_name not in self._instruments
+        }
+        for name in found:
+            self._repos[name] = repos[name]
+        self._storages = found
 
     def app(self) -> web.Application:
         @web.middleware
@@ -354,7 +380,7 @@ class ReadApi:
     def _instrument(self, name: str | None) -> Instrument:
         if not name:
             raise Problem(400, "BAD_PARAMS", "Параметр instrument обязателен")
-        instrument = self._instruments.get(name)
+        instrument = self._instruments.get(name) or self._storages.get(name)
         if instrument is None:
             raise Problem(404, "UNKNOWN_INSTRUMENT", f"Инструмента {name} нет в конфигурации")
         return instrument
@@ -387,7 +413,7 @@ class ReadApi:
                 "version": API_VERSION,
                 "_links": {
                     "self": {"href": "/api/v1"},
-                    "instruments": {"href": "/api/v1/instruments"},
+                    "instruments": {"href": "/api/v1/instruments{?kind}", "templated": True},
                     "events": {"href": "/api/v1/events"},
                     "quality": {"href": "/api/v1/quality"},
                     "candles": {
@@ -417,12 +443,21 @@ class ReadApi:
     # /instruments
     # ------------------------------------------------------------------ #
     async def instruments(self, request: web.Request) -> web.Response:
-        rows = await self._run(self._light, self._instrument_rows)
+        # SPEC-0019 G-7: по умолчанию — прежний список (config.yaml), КБ2 не меняется.
+        kind = request.query.get("kind", KIND_CONFIG)
+        if kind not in INSTRUMENT_KINDS:
+            raise Problem(400, "BAD_PARAMS", f"kind: одно из {', '.join(INSTRUMENT_KINDS)}")
+        chosen: dict[str, Instrument] = {}
+        if kind in (KIND_CONFIG, KIND_ALL):
+            chosen.update(self._instruments)
+        if kind in (KIND_CONTRACTS, KIND_ALL):
+            chosen.update(self._storages)
+        rows = await self._run(self._light, self._instrument_rows, chosen)
         return _hal(
             {
                 "generated_at": self._now(),
                 "instruments": rows,
-                "_links": {"self": {"href": "/api/v1/instruments"}},
+                "_links": {"self": {"href": str(request.rel_url)}},
             }
         )
 
@@ -441,10 +476,10 @@ class ReadApi:
             self._baseline[name] = cached
         return cached
 
-    def _instrument_rows(self) -> list[dict[str, object]]:
+    def _instrument_rows(self, chosen: Mapping[str, Instrument]) -> list[dict[str, object]]:
         today = self._now().date()
         rows: list[dict[str, object]] = []
-        for name, instrument in self._instruments.items():
+        for name, instrument in chosen.items():
             repo = self._repos[name]
             rows.append(
                 self._instrument_row(name, instrument, repo if repo.exists() else None, today)
@@ -458,20 +493,24 @@ class ReadApi:
         repo: MarketDataRepository | None,
         today: date,
     ) -> dict[str, object]:
+        storage = instrument.is_contract_storage
+        empty_baseline: dict[str, object] = {
+            "days": 0,
+            "final": 0,
+            "archive": 0,
+            "quality": "empty",
+            "min_days": self._config.signals.baseline_min_days,
+        }
         if repo is None:
             state, last_trade, verified = UNKNOWN_STATE, None, None
-            baseline: dict[str, object] = {
-                "days": 0,
-                "final": 0,
-                "archive": 0,
-                "quality": "empty",
-                "min_days": self._config.signals.baseline_min_days,
-            }
+            baseline, data_from = empty_baseline, None
         else:
             state = reader.get_data_state(repo)
             last_trade = repo.last_tick_time()
             verified = reader.get_verified_until(repo)
-            baseline = self._baseline_of(name, repo)
+            # SPEC-0014: сигналов по хранилищам контрактов нет — окна норм нет.
+            baseline = empty_baseline if storage else self._baseline_of(name, repo)
+            data_from = repo.first_day()  # SPEC-0019 G-7 (Т-3)
         secid: str | None = instrument.id
         contract: dict[str, object] | None = None
         if instrument.is_continuous:
@@ -479,7 +518,8 @@ class ReadApi:
             secid = None if saved is None else str(saved["ticker"])
             if saved is not None:
                 contract = {"day": today, "reason": saved["reason"]}
-        reason = self._detector_status(name)
+        reason = DETECTORS_CONTRACT_STORAGE if storage else self._detector_status(name)
+        window = instrument.window if storage else None
         return {
             "instrument": name,
             "id": instrument.id,
@@ -497,10 +537,15 @@ class ReadApi:
             "verified_until": verified,
             "baseline": baseline,
             "detectors": {"enabled": reason is None, "reason": reason},
+            # SPEC-0019 G-7: первый день данных; у хранилища контракта — актив и окно.
+            "data_from": data_from,
+            "underlying": instrument.underlying,
+            "window": None if window is None else {"from": window[0], "to": window[1]},
             "_links": {
                 "events": _href("/api/v1/events", instrument=name),
                 "quality": _href("/api/v1/quality", instrument=name),
                 "candles": _href("/api/v1/candles", instrument=name, tf="5m"),
+                "bars": _href("/api/v1/bars", instrument=name, tf="5m"),
             },
         }
 
@@ -758,7 +803,7 @@ class ReadApi:
                 "window": {"from": start, "to": end},
                 "classifier": {
                     "version": bars_cfg.classifier_version,
-                    "level_step_ticks": bars_cfg.step_for(instrument.id),
+                    "level_step_ticks": bars_cfg.step_of(instrument),
                     "min_body_levels": bars_cfg.min_body_levels,
                     "super_min_gap_levels": bars_cfg.super_min_gap_levels,
                     "poc_tie": bars_cfg.poc_tie,

@@ -116,6 +116,8 @@ CLEANUP_RETRY_SEC = 1800.0
 CLEANUP_MAX_PASSES = 48
 #: SPEC-0014: справочник фьючерсов для хранилищ контрактов при запуске — не дольше.
 STORAGES_TIMEOUT_SEC = 20.0
+#: SPEC-0019 G-8: повтор определения хранилищ после сбоя справочника при запуске.
+STORAGES_RETRY_SEC = 600.0
 
 
 async def _resolve_stream_figi(
@@ -292,14 +294,21 @@ def save_contract_uids(
     futures: Mapping[str, FuturesMeta],
 ) -> None:
     """SPEC-0018 G-8: ``uid`` всех контрактов непрерывных фьючерсов (и истёкших) —
-    для баров прошлых дней; справочник уже запрошен для хранилищ контрактов."""
-    entries = [
-        (instrument.storage_name, meta.ticker, meta.uid, meta.figi)
-        for instrument in config.instruments
-        if instrument.is_continuous
-        for meta in roll_mod.contracts_of(instrument, futures.values())
-        if meta.uid
-    ]
+    для баров прошлых дней; справочник уже запрошен для хранилищ контрактов.
+
+    SPEC-0019 G-6: ``uid`` контракта пишется и в его хранилище (ключ ``repos`` —
+    тикер контракта), если оно есть, — в том числе в хранилище истёкшего.
+    """
+    entries: list[tuple[str, str, str, str | None]] = []
+    for instrument in config.instruments:
+        if not instrument.is_continuous:
+            continue
+        for meta in roll_mod.contracts_of(instrument, futures.values()):
+            if not meta.uid:
+                continue
+            entries.append((instrument.storage_name, meta.ticker, meta.uid, meta.figi))
+            if meta.ticker in repos:
+                entries.append((meta.ticker, meta.ticker, meta.uid, meta.figi))
     save_uids(repos, entries)
 
 
@@ -740,6 +749,29 @@ async def resolve_contract_storages(
     return contracts_mod.contract_storages(config, futures.values(), first_days, today)
 
 
+async def retry_storages(
+    resolve: Callable[[], Awaitable[list[Instrument]]],
+    apply: Callable[[list[Instrument]], Awaitable[None]],
+) -> None:
+    """SPEC-0019 G-8: хранилища не определены при запуске — повтор в фоне раз в
+    :data:`STORAGES_RETRY_SEC` до успеха (а не только ночью); стрим не ждёт."""
+    while True:
+        await asyncio.sleep(STORAGES_RETRY_SEC)
+        try:
+            storages = await asyncio.wait_for(resolve(), timeout=STORAGES_TIMEOUT_SEC)
+        except ValueError:
+            raise  # конфликт с явным futures_contract — ошибка конфига (SPEC-0014 A-8)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "CONTRACT_WINDOW_RETRY: хранилища не определены (%s), повтор через %.0f мин",
+                exc,
+                STORAGES_RETRY_SEC / 60,
+            )
+            continue
+        await apply(storages)
+        return
+
+
 def log_task_death(task: asyncio.Task[None]) -> None:
     """SPEC-0008 G-8: фоновая задача, завершившаяся ошибкой, — ERROR в лог сразу.
 
@@ -767,19 +799,29 @@ async def amain(config: AppConfig) -> int:
         for instrument in config.instruments
     ]
     # SPEC-0014 G-3: хранилища ближайших контрактов — до открытия стрима (один запрос
-    # справочника); сеть недоступна — без них, повтор в ночном обслуживании.
+    # справочника); сеть недоступна — без них, повтор в фоне (SPEC-0019 G-8) и ночью.
     storage_collectors: dict[str, DataCollector] = {}
     storage_tasks: list[asyncio.Task[None]] = []
     state: dict[str, AppConfig] = {"config": config}
+    #: SPEC-0019: текущие хранилища и их получатели (API, поток баров).
+    current_storages: list[Instrument] = []
+    storage_sinks: list[Callable[[list[Instrument]], None]] = []
 
     async def contracts_and_storages() -> list[Instrument]:
         futures = await fetch_all_futures(config)
-        try:  # SPEC-0018 G-8: uid контрактов для баров прошлых дней
+        storages = await resolve_contract_storages(config, repos, futures, datetime.now(UTC).date())
+        for instrument in storages:
+            if instrument.storage_name not in repos:
+                repos[instrument.storage_name] = MarketDataRepository(
+                    config.storage_root, instrument
+                )
+        try:  # SPEC-0018 G-8, SPEC-0019 G-6: uid контрактов — и в их хранилищах
             await asyncio.to_thread(save_contract_uids, config, repos, futures)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Не удалось сохранить uid контрактов: %s", exc)
-        return await resolve_contract_storages(config, repos, futures, datetime.now(UTC).date())
+        return storages
 
+    storages_failed = False
     try:
         startup_storages = await asyncio.wait_for(
             contracts_and_storages(), timeout=STORAGES_TIMEOUT_SEC
@@ -787,8 +829,15 @@ async def amain(config: AppConfig) -> int:
     except ValueError:
         raise  # конфликт с явным futures_contract — ошибка конфига (SPEC-0014 A-8)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Хранилища контрактов не определены при запуске: %s", exc)
+        logger.warning(
+            "CONTRACT_WINDOW_RETRY: хранилища не определены (%s), повтор через %.0f мин",
+            exc,
+            STORAGES_RETRY_SEC / 60,
+        )
         startup_storages = []
+        storages_failed = any(
+            i.is_continuous and config.contracts_of(i) > 0 for i in config.instruments
+        )
 
     # SPEC-0009: одно стрим-соединение на все инструменты (лимит T-Invest — 16).
     # SPEC-0012: режимы и сессии по расписанию — общие для сигналов и сторожа тишины.
@@ -823,6 +872,9 @@ async def amain(config: AppConfig) -> int:
         if reconciler is not None:
             reconciler.set_config(extended)
         state["config"] = extended
+        current_storages[:] = storages
+        for sink in storage_sinks:  # SPEC-0019 G-1, G-5: API и поток баров
+            sink(storages)
         logger.info(
             "CONTRACT_WINDOW: хранилищ %d, собираются %d (%s)",
             len(storages),
@@ -866,12 +918,20 @@ async def amain(config: AppConfig) -> int:
     if config.bars.stream.enabled:
         # SPEC-0018: поток cluster.bars; только читает SQLite, коллектор не ждёт (G-7).
         by_name = {c.instrument.storage_name: c for c in collectors}
+
+        def watermark(name: str) -> datetime | None:
+            # SPEC-0019 G-5: у хранилища в окне — водяной знак его коллектора.
+            collector = by_name.get(name) or storage_collectors.get(name)
+            return None if collector is None else collector.flushed_through
+
         bar_stream = BarStream(
             config,
-            {i.storage_name: repos[i.storage_name] for i in config.instruments},
+            repos,  # общий словарь: хранилища контрактов добавляются по ходу (SPEC-0019)
             BarsRepository(config.storage_root),
-            lambda name: by_name[name].flushed_through if name in by_name else None,
+            watermark,
         )
+        bar_stream.set_storages(current_storages)
+        storage_sinks.append(bar_stream.set_storages)
         signal_tasks.append(bar_stream.run())
 
     stop_event = asyncio.Event()
@@ -899,6 +959,10 @@ async def amain(config: AppConfig) -> int:
         SignalRepository(config.storage_root),
         engine.detector_status if engine is not None else (lambda _n: DETECTORS_SIGNALS_DISABLED),
     )
+    if api_server is not None:  # SPEC-0019 G-1: ключи хранилищ контрактов в API
+        server_api = api_server.api
+        server_api.set_storages(current_storages, repos)
+        storage_sinks.append(lambda storages: server_api.set_storages(storages, repos))
 
     background_refresh: list[asyncio.Task[None]] = []
 
@@ -935,6 +999,12 @@ async def amain(config: AppConfig) -> int:
     scheduler_task = asyncio.create_task(run_scheduler(config, nightly))
     start_background_refresh()
 
+    async def storages_found(storages: list[Instrument]) -> None:
+        """SPEC-0019 G-8: хранилища после повтора — коллекторы, подписка, API, поток."""
+        await apply_storages(storages)
+        start_background_refresh()
+        hub.request_reconnect(resolve=True)  # FIGI новых хранилищ в подписку
+
     background = [
         hub_task,
         scheduler_task,
@@ -943,6 +1013,10 @@ async def amain(config: AppConfig) -> int:
         ),
         *(asyncio.create_task(task) for task in signal_tasks),
     ]
+    if storages_failed:
+        background.append(
+            asyncio.create_task(retry_storages(contracts_and_storages, storages_found))
+        )
     if config.iss.enabled:
         # SPEC-0003: лента Мосбиржи — источник номеров сделок и ОИ по сделкам.
         iss_repo = IssTapeRepository(config.storage_root)

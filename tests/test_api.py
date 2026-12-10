@@ -10,7 +10,7 @@ import socket
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +27,14 @@ from test_signals import SBER, SI, T0, candidate, make_engine
 from cluster_source import api as api_mod
 from cluster_source import reader
 from cluster_source.api import ReadApi, start_api
-from cluster_source.config import ApiConfig, AppConfig, BarsConfig, SignalsConfig
+from cluster_source.config import (
+    ApiConfig,
+    AppConfig,
+    BarsConfig,
+    Instrument,
+    InstrumentType,
+    SignalsConfig,
+)
 from cluster_source.database import MarketDataRepository, SignalRepository
 
 UTC = UTC
@@ -495,6 +502,122 @@ async def test_api_quality_intervals(env: tuple[Env, Any]) -> None:
     _, body = await get(client, "/api/v1/quality")  # по умолчанию — все, с начала суток МСК
     assert {r["instrument"] for r in body["instruments"]} == {"SBER", "Si_CONTINUOUS"}
     assert body["window"]["from"] == "2026-10-12T21:00:00.000000Z"
+
+
+# --------------------------------------------------------------------------- #
+# Хранилища контрактов (SPEC-0019)
+# --------------------------------------------------------------------------- #
+SIH7 = Instrument(
+    id="SiH7",
+    type=InstrumentType.FUTURES_CONTRACT,
+    tick_size=1,
+    lot_size=1,
+    underlying="Si",
+    window=(date(2026, 9, 18), date(2027, 3, 18)),
+)
+UID_H7 = "8d3b4a3e-63c5-4e2b-9d7c-1f0a6c2e9b11"
+
+
+def with_storage(state: Env) -> MarketDataRepository:
+    """Хранилище SiH7, как его подключает amain (SPEC-0019 G-1)."""
+    repo = MarketDataRepository(state.cfg.storage_root, SIH7)
+    repo.count_hot()  # базу создаёт коллектор
+    state.api.set_storages([SIH7], {**state.repos, "SiH7": repo})
+    return repo
+
+
+async def test_api_instruments_kind(env: tuple[Env, Any]) -> None:
+    """SPEC-0019 A-7 (G-7): по умолчанию — прежний список config.yaml; kind=contracts —
+    хранилища контрактов с underlying и window; kind=all — все; неверный kind — 400;
+    ответ по схеме 1.2.0."""
+    state, client = env
+    with_storage(state)
+    _, body = await get(client, "/api/v1/instruments")
+    assert {r["instrument"] for r in check(body, "InstrumentList")["instruments"]} == {
+        "SBER", "Si_CONTINUOUS"}  # fmt: skip
+    status, body = await get(client, "/api/v1/instruments", kind="contracts")
+    assert status == 200
+    (row,) = check(body, "InstrumentList")["instruments"]
+    assert (row["instrument"], row["id"], row["type"], row["secid"], row["contract"]) == (
+        "SiH7", "SiH7", "futures_contract", "SiH7", None)  # fmt: skip
+    assert row["underlying"] == "Si"
+    assert row["window"] == {"from": "2026-09-18", "to": "2027-03-18"}
+    assert row["detectors"] == {"enabled": False, "reason": "contract_storage"}
+    assert row["baseline"]["quality"] == "empty"
+    assert row["_links"]["bars"]["href"] == "/api/v1/bars?instrument=SiH7&tf=5m"
+    _, body = await get(client, "/api/v1/instruments", kind="all")
+    rows = {r["instrument"]: r for r in check(body, "InstrumentList")["instruments"]}
+    assert set(rows) == {"SBER", "Si_CONTINUOUS", "SiH7"}
+    assert (rows["SBER"]["underlying"], rows["SBER"]["window"]) == (None, None)
+    status, problem = await get(client, "/api/v1/instruments", kind="futures")
+    assert (status, problem["code"]) == (400, "BAD_PARAMS")
+    _, root = await get(client, "/api/v1")
+    assert root["version"] == yaml.safe_load(OPENAPI.read_text("utf-8"))["info"]["version"]
+
+
+async def test_api_instruments_data_from(env: tuple[Env, Any]) -> None:
+    """SPEC-0019 A-7 (G-7, Т-3): data_from — первый UTC-день со сделками (Parquet или
+    SQLite); нет данных — null."""
+    state, client = env
+    seed_ticks(state.repos["SBER"])  # 12.10 в Parquet, 13.10 в SQLite
+    storage = with_storage(state)
+    storage.insert_ticks([tick_row(T0 - timedelta(days=3), 80000.0, 1, "BUY", "SiH7"),
+                          tick_row(T0, 80001.0, 1, "SELL", "SiH7")])  # fmt: skip
+    _, body = await get(client, "/api/v1/instruments", kind="all")
+    rows = {r["instrument"]: r for r in check(body, "InstrumentList")["instruments"]}
+    assert rows["SBER"]["data_from"] == "2026-10-12"
+    assert rows["Si_CONTINUOUS"]["data_from"] is None
+    assert rows["SiH7"]["data_from"] == "2026-10-10"
+    assert storage.first_day() == "2026-10-10"
+
+
+async def test_api_bars_contract_storage(env: tuple[Env, Any]) -> None:
+    """SPEC-0019 A-1 (G-1, G-2): /bars?instrument=SiH7 — бары хранилища контракта:
+    instrument = secid = SiH7, uid контракта, шаг уровней актива; свечи, footprint и
+    качество по тому же ключу; неизвестный ключ — 404."""
+    state, client = env
+    cfg = replace(
+        state.cfg,
+        bars=replace(state.cfg.bars, level_step_ticks_by_instrument={"Si": 5}),
+    )
+    state.api = ReadApi(cfg, state.repos, state.signal_repo, lambda _n: None, KEY,
+                        now=lambda: state.now[0])  # fmt: skip
+    await client.close()
+    client = TestClient(TestServer(state.api.app()))
+    await client.start_server()
+    try:
+        repo = with_storage(state)
+        repo.save_uid("SiH7", UID_H7, "FUTSI0327000", T0.isoformat())
+        t = T0.replace(minute=30, second=0)
+        repo.insert_ticks(
+            [
+                tick_row(t, 80010.0, 2, "BUY", "SiH7"),
+                tick_row(t + timedelta(seconds=10), 80000.0, 40, "SELL", "SiH7"),
+                tick_row(t + timedelta(minutes=6), 80030.0, 5, "BUY", "SiH7"),
+            ]
+        )
+        window = {"from": t.isoformat(), "to": (t + timedelta(minutes=10)).isoformat()}
+        status, body = await get(client, "/api/v1/bars", instrument="SiH7", tf="5m", **window)
+        assert status == 200
+        check(body, "Bars")
+        assert body["instrument"] == "SiH7" and body["classifier"]["level_step_ticks"] == 5
+        first = body["bars"][0]
+        assert (first["instrument"], first["secid"], first["uid"]) == ("SiH7", "SiH7", UID_H7)
+        assert first["level_step"] == 5.0
+        for path, params in (("/api/v1/candles", {"tf": "5m", **window}),
+                             ("/api/v1/footprint", {"from": t.isoformat(), "minutes": 5}),
+                             ("/api/v1/quality", {}),
+                             ("/api/v1/events", {})):  # fmt: skip
+            status, _ = await get(client, path, instrument="SiH7", **params)
+            assert status == 200, path
+        _, candles = await get(client, "/api/v1/candles", instrument="SiH7", tf="5m", **window)
+        assert candles["contracts"][0]["secid"] == "SiH7"
+        status, problem = await get(client, "/api/v1/bars", instrument="SiX9", **window)
+        assert (status, problem["code"]) == (404, "UNKNOWN_INSTRUMENT")
+        _, quality = await get(client, "/api/v1/quality")  # по умолчанию — config.yaml
+        assert {q["instrument"] for q in quality["instruments"]} == {"SBER", "Si_CONTINUOUS"}
+    finally:
+        await client.close()
 
 
 # --------------------------------------------------------------------------- #

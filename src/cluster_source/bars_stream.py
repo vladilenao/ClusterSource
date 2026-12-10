@@ -21,14 +21,14 @@ import asyncio
 import logging
 import statistics
 from collections import Counter, defaultdict
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from cluster_source import cluster_bars as cb
 from cluster_source import reader
-from cluster_source.config import AppConfig
+from cluster_source.config import AppConfig, Instrument
 from cluster_source.database import BarsRepository, MarketDataRepository
 from cluster_source.signals import events as ev
 from cluster_source.signals.publisher import OutboxPublisher, RedisLike, redis_client
@@ -48,6 +48,45 @@ EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 Rows = dict[str, list[dict[str, object]]]
 #: Результат инструмента за проход: записи и курсоры (пишутся одной транзакцией).
 Batch = tuple[list[ev.Event], dict[str, str]]
+
+
+def stream_names(
+    config: AppConfig, storages: Iterable[Instrument], today: date
+) -> tuple[list[str], list[str]]:
+    """Хранилища в потоке: ``(preliminary, final)`` (SPEC-0019 G-4, G-5).
+
+    Инструменты ``config.yaml`` (с фильтром ``bars.stream.instruments`` по ``id``);
+    непрерывный фьючерс с хранилищами контрактов (N ≥ 2) сам в поток не идёт —
+    вместо него его хранилища: ``preliminary`` — окно содержит ``today``,
+    ``final`` — ещё и окно, кончившееся не раньше ``final_horizon_days`` назад.
+    Так на один ``uid`` приходится одна запись (G-4). ``contracts: 0`` —
+    непрерывный ряд, как в SPEC-0018.
+    """
+    settings = config.bars.stream
+    only = set(settings.instruments)
+    horizon = today - timedelta(days=settings.final_horizon_days)
+    prelim: list[str] = []
+    final: list[str] = []
+    own: dict[str, list[Instrument]] = defaultdict(list)
+    for storage in storages:
+        if storage.underlying is not None:
+            own[storage.underlying].append(storage)
+    for instrument in config.instruments:
+        if instrument.is_contract_storage or (only and instrument.id not in only):
+            continue
+        # SPEC-0019 G-4: актив с хранилищами — только хранилища (даже пока они не
+        # определены, G-8): иначе у активного контракта две записи на uid.
+        if instrument.is_continuous and config.contracts_of(instrument) > 0:
+            for storage in own.get(instrument.id, []):
+                window = storage.window
+                if window is None or window[0] <= today and window[1] >= horizon:
+                    final.append(storage.storage_name)
+                    if storage.in_window(today):
+                        prelim.append(storage.storage_name)
+            continue
+        prelim.append(instrument.storage_name)
+        final.append(instrument.storage_name)
+    return prelim, final
 
 
 def floor_tf(moment: datetime, tf: str) -> datetime:
@@ -82,9 +121,9 @@ class BarStream:
     ) -> None:
         self._config = config
         self._settings = config.bars.stream
-        only = set(self._settings.instruments)
-        # SPEC-0018: только инструменты config.yaml (не хранилища контрактов SPEC-0014).
-        self._names = [i.storage_name for i in config.instruments if not only or i.id in only]
+        #: SPEC-0019 G-4, G-5: состав потока — :func:`stream_names` на каждом проходе.
+        self._storages: list[Instrument] = []
+        self._composition: tuple[tuple[str, ...], tuple[str, ...]] | None = None
         self._repos = repos
         self._repo = bars_repo
         self._watermark = watermark
@@ -104,6 +143,28 @@ class BarStream:
         self._meta: dict[str, str] = {}
         self._last_error_log: dict[str, datetime] = {}
         self._stats: _DayStats | None = None
+
+    def set_storages(self, storages: Iterable[Instrument]) -> None:
+        """SPEC-0019 G-5: хранилища контрактов (старт, ночь, повтор G-8); их
+        репозитории — в общем ``repos`` процесса."""
+        self._storages = list(storages)
+
+    def names(self, kind: str) -> list[str]:
+        """Хранилища прохода ``kind`` сейчас; смена состава — ``BARS_STREAM_INSTRUMENTS``."""
+        prelim, final = stream_names(self._config, self._storages, self._now().date())
+        composition = (tuple(prelim), tuple(final))
+        if composition != self._composition:
+            self._composition = composition
+            storages = {i.storage_name for i in self._storages}
+            replaced = {i.underlying for i in self._storages}
+            logger.info(
+                "BARS_STREAM_INSTRUMENTS: %d (хранилища контрактов %d, "
+                "непрерывные вместо хранилищ — %d)",
+                len(final),
+                sum(1 for name in final if name in storages),
+                sum(1 for i in self._config.instruments if i.is_continuous and i.id in replaced),
+            )
+        return [name for name in (prelim if kind == PRELIM else final) if name in self._repos]
 
     def _get_client(self) -> RedisLike:
         if self._client is None:
@@ -315,7 +376,7 @@ class BarStream:
         self._meta = await asyncio.to_thread(self._repo.meta_items)
         events: list[ev.Event] = []
         meta: dict[str, str] = {}
-        for name in self._names:
+        for name in self.names(kind):
             try:
                 result = await job(name)
             except asyncio.CancelledError:

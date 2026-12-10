@@ -852,6 +852,22 @@ class MarketDataRepository:
     # ------------------------------------------------------------------ #
     # Обнаружение / состояние
     # ------------------------------------------------------------------ #
+    def first_day(self) -> str | None:
+        """Первый UTC-день со сделками (Parquet или SQLite), ``None`` — данных нет.
+
+        SPEC-0019 G-7: минимум имён Parquet и ``MIN(timestamp)`` горячего
+        хранилища по индексу — без перебора всех сделок.
+        """
+        days = self.parquet_days_available()
+        with self.session() as conn:
+            row = conn.execute(
+                "SELECT MIN(timestamp) FROM ticks_hot_store WHERE ticker = ?",
+                (self.instrument.storage_name,),
+            ).fetchone()
+        if row is not None and row[0] is not None:
+            days.add(str(row[0])[:10])
+        return min(days) if days else None
+
     def available_days(self) -> set[str]:
         """Объединение горячих и холодных дней для этого инструмента."""
         return self.hot_days_available() | self.parquet_days_available()

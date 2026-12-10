@@ -275,6 +275,11 @@ class BarsConfig:
         """Шаг уровней инструмента в тиках."""
         return self.level_step_ticks_by_instrument.get(instrument_id, self.level_step_ticks)
 
+    def step_of(self, instrument: Instrument) -> int:
+        """Шаг уровней хранилища: у хранилища контракта — шаг актива, чтобы бар
+        ``SiH7`` и бар ``Si_CONTINUOUS`` давали одну метку (SPEC-0019 G-2)."""
+        return self.step_for(instrument.underlying or instrument.id)
+
     @property
     def params(self) -> BarParams:
         return BarParams(

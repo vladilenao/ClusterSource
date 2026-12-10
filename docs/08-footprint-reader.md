@@ -212,6 +212,18 @@ batch.flush_interval_sec` (API), поток `cluster.bars` передаёт во
 Бар с `quality` не `ok` получает `NONE` (`none_reason = quality`); OHLCV, POC
 и место дельты остаются.
 
+**Бары конкретного контракта ([SPEC-0019](specs/0019-contract-bars.md)).**
+Хранилище контракта SPEC-0014 (`SiH7`) читается тем же `get_cluster_bars`:
+`secid` = `instrument` = тикер контракта, `uid` — из `instrument_uids` самого
+хранилища (`main.save_contract_uids` пишет его туда при каждом определении
+хранилищ, в том числе у истёкших), качество и ревизия — по отметкам, сверке и
+вердиктам хранилища (отметки `contract_roll` непрерывного ряда в нём нет).
+Шаг уровней — `BarsConfig.step_of(instrument)`: у хранилища — шаг актива
+(`level_step_ticks_by_instrument[underlying]`), поэтому в день, когда контракт
+активен в склейке, бар `SiH7` и бар `Si_CONTINUOUS` дают одну метку.
+`MarketDataRepository.first_day()` — первый UTC-день с данными (`data_from` в
+`/instruments`).
+
 ## 8.4. Конкурентный доступ
 
 Чтение безопасно во время работы коллектора: SQLite в режиме WAL позволяет

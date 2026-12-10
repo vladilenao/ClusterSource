@@ -1,7 +1,7 @@
 asyncapi: 3.0.0
 info:
   title: ClusterSource events (Redis Streams cluster.events, cluster.bars)
-  version: "1.1.0"
+  version: "1.2.0"
   description: |
     События ClusterSource для торгового робота (SPEC-0008, контракт сигнала —
     SPEC-0001): сигналы по объёмам, итоги их проверки и смена качества данных
@@ -34,6 +34,11 @@ info:
     1.1.0 (SPEC-0018): второй поток `cluster.bars` — запись на каждый закрытый
     кластерный бар (SPEC-0017) в том же конверте и с той же механикой доставки;
     хранение — `bars.stream.retention_days` (7 суток), а не 90.
+
+    1.2.0 (SPEC-0019, только описание): бары фьючерса в `cluster.bars` идут из
+    хранилищ его контрактов (`ticker` = тикер контракта, `SiH7`), непрерывный ряд
+    (`Si_CONTINUOUS`) актива с хранилищами в поток не идёт — на один `uid` одна
+    запись ревизии. Робот ключует по `uid` и не фильтрует по `ticker`.
 servers:
   redis:
     host: "{redis_host}"
@@ -70,7 +75,10 @@ channels:
       (XGROUP CREATE cluster.bars robot-v1 0-0 MKSTREAM), XACK после идемпотентной
       записи по event_id; ключ бара — (uid, иначе secid) + timeframe + open_time +
       classifier_version; final заменяет preliminary, preliminary после final того же
-      ключа игнорируется.
+      ключа игнорируется. Фьючерсы (SPEC-0019 G-4, G-5): записи хранилищ контрактов —
+      preliminary у контрактов, окно которых содержит сегодня, final ещё и у вышедших
+      из окна не раньше bars.stream.final_horizon_days; непрерывный ряд актива с
+      хранилищами (contracts ≥ 2) в поток не идёт, с contracts: 0 — идёт, как раньше.
     servers:
       - $ref: "#/servers/redis"
     messages:
@@ -190,8 +198,10 @@ components:
         ticker:
           type: string
           minLength: 1
-          description: Ключ хранения ClusterSource (SBER, Si_CONTINUOUS).
-          examples: [SBER, Si_CONTINUOUS]
+          description: >-
+            Ключ хранения ClusterSource (SBER, Si_CONTINUOUS); в cluster.bars у
+            фьючерса — ключ хранилища контракта (SiH7, SPEC-0019).
+          examples: [SBER, Si_CONTINUOUS, SiH7]
         secid:
           type: string
           minLength: 1

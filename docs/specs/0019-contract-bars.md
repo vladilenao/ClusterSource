@@ -1,6 +1,6 @@
 # SPEC-0019: Кластерные бары конкретных контрактов фьючерсов
 
-**Статус:** Согласовано · **Обновлено:** 2026-12-10 · **Зависит от:** SPEC-0004, 0005, 0006, 0009, 0014, 0016, 0017, 0018
+**Статус:** Готово · **Обновлено:** 2026-12-10 · **Зависит от:** SPEC-0004, 0005, 0006, 0009, 0014, 0016, 0017, 0018
 
 ## Зачем
 
@@ -180,8 +180,8 @@ ClusterSource отдаёт кластерные бары только инстр
 - Дано: `fetch_all_futures` не ответил за 20 с.
 - Тогда: стрим открывается без хранилищ, WARNING `CONTRACT_WINDOW_RETRY`;
   через 10 мин повтор успешен — хранилища, их коллекторы, подписка
-  (`resolve` не нужен — FIGI контрактов в хабе) и поток подхватывают их
-  (`CONTRACT_WINDOW`).
+  (`request_reconnect(resolve=True)`: FIGI новых хранилищ разрешаются при
+  переподключении), API и поток подхватывают их (`CONTRACT_WINDOW`).
 
 **Сценарий: список для эмулятора**
 - Когда: `GET /api/v1/instruments?kind=contracts`.
@@ -209,8 +209,9 @@ ClusterSource отдаёт кластерные бары только инстр
   | `window` | `{from: date, to: date}` \| null | окно хранилища, иначе `null` |
 
   У хранилища контракта `secid` = его тикер, `contract` = `null`,
-  `baseline` — пустое окно, `detectors.enabled = false` (сигналов по
-  хранилищам нет, SPEC-0014).
+  `baseline` — пустое окно, `detectors = {enabled: false, reason:
+  contract_storage}` (новое значение перечисления; сигналов по хранилищам
+  нет, SPEC-0014). В `_links` строки — ещё `bars`.
 - `ClusterBar` не меняется.
 
 **Совместимость.** КБ2 (UI): список по умолчанию прежний, новые поля
@@ -240,11 +241,13 @@ Redis вместо ≈ 40 (7 суток ≈ 0,35 ГБ); сборка часов�
 - `BarStream.set_storages(storages)` и водяной знак коллекторов хранилищ;
   выбор инструментов потока — `bars_stream.stream_names(config, storages,
   today)` (G-4, G-5).
-- `BarsConfig.step_for` получает инструмент: `underlying or id` (G-2).
+- `BarsConfig.step_of(instrument)` — `step_for(underlying or id)` (G-2).
 - `main.save_contract_uids` пишет `uid` и в хранилище контракта (G-6).
 - `MarketDataRepository.first_day()` — минимум из имён Parquet и
   `MIN(timestamp)` горячего хранилища (без `DISTINCT` по всем сделкам) (G-7).
-- `main.amain`: повтор `contracts_and_storages` (G-8).
+- `main.retry_storages` — повтор `contracts_and_storages` раз в
+  `STORAGES_RETRY_SEC`; запускается в `amain`, если при старте справочник не
+  ответил (G-8).
 
 ## Наблюдаемость
 
@@ -268,6 +271,8 @@ Redis вместо ≈ 40 (7 суток ≈ 0,35 ГБ); сборка часов�
 | A-6 | `uid` истёкшего контракта сохранён в его хранилище и попадает в бар (G-6) | `test_contract_uid_saved_in_storage` |
 | A-7 | `/instruments`: по умолчанию прежний список; `kind=contracts`/`all`; `data_from`, `underlying`, `window`; неверный `kind` — 400; схема 1.2.0 (G-7) | `test_api_instruments_kind`, `test_api_instruments_data_from` |
 | A-8 | Сбой справочника при запуске — повтор в фоне, стрим не ждёт; успех подключает хранилища к хабу, API и потоку (G-8) | `test_storages_retry_after_startup_failure` |
+
+Правила состава потока (G-4, G-5) — ещё `test_stream_names_rules`.
 
 ## Затронутые документы
 
@@ -314,3 +319,10 @@ SPEC-0017 и SPEC-0018 («Не делаем» — ссылка сюда), AGENTS
 - **2026-12-10** — Согласовано владелицей с вариантами по умолчанию: окно
   ролла отдельной настройкой не задаётся (1), дни до начала сбора — не в этой
   спеке (2), непрерывный фьючерс с хранилищами из потока убирается (3).
+- **2026-12-10** — Реализовано, статус «Готово» (все критерии с тестами).
+  Уточнения по коду: шаг уровней — новый `BarsConfig.step_of(instrument)`
+  (`step_for(id)` остался); у хранилища в `/instruments`
+  `detectors.reason = contract_storage`; после повтора G-8 нужен
+  `request_reconnect(resolve=True)` — FIGI новых хранилищ кэш фабрики
+  соединения не знает; в `final` потока — только хранилища, окно которых уже
+  началось. Версия API в корне `/api/v1` приведена к контракту (была 1.0.0).

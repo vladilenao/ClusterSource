@@ -241,7 +241,8 @@ def test_bar_event_id_deterministic(cfg: AppConfig) -> None:
 async def test_every_closed_bar_published(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """SPEC-0018 A-2 (G-2): запись на каждый закрытый бар каждого tf, включая NONE и
     degraded; бар без сделок — без записи; бар без secid — BARS_NO_SECID."""
-    cfg = stream_config(tmp_path, [SBER, SI], ("1m", "5m"))
+    # SPEC-0019 G-4: непрерывный ряд в потоке — только у актива без хранилищ контрактов.
+    cfg = stream_config(tmp_path, [SBER, replace(SI, contracts=0)], ("1m", "5m"))
     h = await started(cfg)
     h.repos["SBER"].save_quality([((T + timedelta(minutes=2)).isoformat(), "stream_gap")], [])
     h.at(T + timedelta(minutes=10, seconds=5))
