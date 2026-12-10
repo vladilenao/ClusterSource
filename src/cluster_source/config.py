@@ -148,6 +148,8 @@ class FuturesMeta:
     #: Последний день торгов (``last_trade_date``); раньше ``expiration`` на день и
     #: больше (SPEC-0013).
     last_trade: date | None = None
+    #: T-Invest ``instrument_uid`` (SPEC-0018 G-8); пусто — неизвестен.
+    uid: str = ""
 
     @property
     def active_until(self) -> date:
@@ -218,6 +220,43 @@ class ApiConfig:
 
 
 @dataclass(frozen=True)
+class BarsStreamConfig:
+    """Поток ``cluster.bars`` в Redis (SPEC-0018). Соединение — ``signals.redis``;
+    эти параметры не входят в правило версии классификатора (SPEC-0017 G-6)."""
+
+    enabled: bool = False
+    stream: str = "cluster.bars"
+    retention_days: int = 7
+    #: Инструменты потока по ``id`` из ``tickers``; пусто — все.
+    instruments: tuple[str, ...] = ()
+    #: Запас на доставку последних сделок бара стримом (G-6).
+    settle_sec: float = 2.0
+    catch_up_hours: float = 24.0
+    final_horizon_days: float = 3.0
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> BarsStreamConfig:
+        stream = str(raw.get("stream", "cluster.bars")).strip()
+        if not stream:
+            raise ValueError("bars.stream.stream: пустое имя потока")
+        out = cls(
+            enabled=bool(raw.get("enabled", False)),
+            stream=stream,
+            retention_days=int(raw.get("retention_days", 7)),
+            instruments=tuple(str(i) for i in raw.get("instruments", ()) or ()),
+            settle_sec=float(raw.get("settle_sec", 2.0)),
+            catch_up_hours=float(raw.get("catch_up_hours", 24.0)),
+            final_horizon_days=float(raw.get("final_horizon_days", 3.0)),
+        )
+        if out.retention_days < 1:
+            raise ValueError(f"bars.stream.retention_days: {out.retention_days} — не меньше 1")
+        for name in ("settle_sec", "catch_up_hours", "final_horizon_days"):
+            if getattr(out, name) < 0:
+                raise ValueError(f"bars.stream.{name}: не может быть < 0")
+        return out
+
+
+@dataclass(frozen=True)
 class BarsConfig:
     """Кластерные бары и классификатор (SPEC-0017). Любая правка правил или
     параметров, кроме ``timeframes``, — новая ``classifier_version`` (G-6)."""
@@ -230,6 +269,7 @@ class BarsConfig:
     min_body_levels: int = 1
     super_min_gap_levels: int = 1
     poc_tie: str = "nearest_to_body"
+    stream: BarsStreamConfig = field(default_factory=BarsStreamConfig)
 
     def step_for(self, instrument_id: str) -> int:
         """Шаг уровней инструмента в тиках."""
@@ -281,6 +321,7 @@ class BarsConfig:
             min_body_levels=min_body,
             super_min_gap_levels=min_gap,
             poc_tie=poc_tie,
+            stream=BarsStreamConfig.from_raw(raw.get("stream", {}) or {}),
         )
 
 
@@ -470,6 +511,8 @@ class AppConfig:
             raise ValueError(
                 f"bars.level_step_ticks_by_instrument: нет в tickers — {', '.join(unknown_ids)}"
             )
+        if unknown_ids := sorted(set(bars.stream.instruments) - known_ids):
+            raise ValueError(f"bars.stream.instruments: нет в tickers — {', '.join(unknown_ids)}")
 
         return cls(
             token=token_value,

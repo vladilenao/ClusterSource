@@ -751,7 +751,6 @@ class ReadApi:
             links["next"] = {
                 "href": str(request.rel_url.update_query({"from": iso(end), "to": iso(end + span)}))
             }
-        minutes = cluster_bars.TF_MINUTES[tf]
         return _hal(
             {
                 "instrument": name,
@@ -764,20 +763,8 @@ class ReadApi:
                     "super_min_gap_levels": bars_cfg.super_min_gap_levels,
                     "poc_tie": bars_cfg.poc_tie,
                 },
-                "bars": [
-                    {
-                        **row,
-                        "_links": {
-                            "footprint": _href(
-                                "/api/v1/footprint",
-                                instrument=name,
-                                minutes=minutes,
-                                **{"from": iso(row["open_time"])},  # type: ignore[arg-type]
-                            )
-                        },
-                    }
-                    for row in rows
-                ],
+                # SPEC-0018 G-1: тот же объект, что поле bar записи cluster.bars.
+                "bars": [cluster_bars.bar_resource(row) for row in rows],
                 "_links": links,
             }
         )

@@ -304,6 +304,7 @@ super_min_gap_levels`. POC вплотную к телу (`gap_levels = 0`) — �
 |------|-----|----------|
 | `instrument` | string | ключ хранения ClusterSource (как `ticker` в `cluster.events`) |
 | `secid` | string \| null | тикер биржи дня бара; робот сопоставляет по нему, как `cluster.events` |
+| `uid` | string \| null | T-Invest `instrument_uid` тикера `secid` — добавлен [SPEC-0018](0018-cluster-bars-stream.md) G-8 (OpenAPI 1.1.0, не в `required`) |
 | `timeframe` | string | `1m` / `5m` / `15m` / `1h` |
 | `open_time` | date-time | начало бара, UTC (G-4) |
 | `revision` | `preliminary` \| `final` | «Качество и ревизия» |
@@ -328,8 +329,8 @@ super_min_gap_levels`. POC вплотную к телу (`gap_levels = 0`) — �
 | `delta_peak_pos` | number \| null | место дельты, 0…1 |
 
 Поля сверх разд. 3 спецификации стратегии: `instrument`, `quality_reasons`,
-`poc_bar_pos`, `none_reason` (открытый вопрос 3). `uid` в баре нет
-(открытый вопрос 2).
+`poc_bar_pos`, `none_reason` (открытый вопрос 3). `uid` добавлен
+SPEC-0018 (G-8): робот сопоставляет по нему, иначе по `secid`.
 
 ## Поведение
 

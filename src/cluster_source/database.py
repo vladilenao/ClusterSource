@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TypeVar, cast
@@ -175,6 +175,17 @@ class MarketDataRepository:
             CREATE TABLE IF NOT EXISTS meta (
                 key    TEXT PRIMARY KEY,
                 value  TEXT NOT NULL
+            )
+            """
+        )
+        # SPEC-0018 G-8: secid → T-Invest instrument_uid (контракты непрерывного — свои строки).
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS instrument_uids (
+                secid       TEXT PRIMARY KEY,
+                uid         TEXT NOT NULL,
+                figi        TEXT,
+                updated_at  TEXT NOT NULL
             )
             """
         )
@@ -732,6 +743,29 @@ class MarketDataRepository:
             )
             conn.commit()
             return cur.rowcount == 1
+
+    # ------------------------------------------------------------------ #
+    # instrument_uid по тикеру биржи (SPEC-0018 G-8)
+    # ------------------------------------------------------------------ #
+    def save_uid(self, secid: str, uid: str, figi: str | None, now: str) -> str | None:
+        """Запоминает ``uid`` тикера биржи; возвращает прежний ``uid``, если он был другим."""
+        with self.session() as conn:
+            row = conn.execute(
+                "SELECT uid FROM instrument_uids WHERE secid = ?", (secid,)
+            ).fetchone()
+            conn.execute(
+                "INSERT OR REPLACE INTO instrument_uids (secid, uid, figi, updated_at)"
+                " VALUES (?, ?, ?, ?)",
+                (secid, uid, figi or None, now),
+            )
+            conn.commit()
+        return None if row is None or str(row[0]) == uid else str(row[0])
+
+    def uids(self) -> dict[str, str]:
+        """Все сохранённые соответствия ``{secid: uid}``."""
+        with self.session() as conn:
+            rows = conn.execute("SELECT secid, uid FROM instrument_uids").fetchall()
+        return {str(r[0]): str(r[1]) for r in rows}
 
     # ------------------------------------------------------------------ #
     # Запись в холодное хранилище (Parquet)
@@ -1715,7 +1749,126 @@ def _iss_arrow_table(chunk: list[tuple[Any, ...]]) -> pa.Table:
     return pa.Table.from_pydict(arrays, schema=_ISS_ARROW_SCHEMA)
 
 
-class SignalRepository:
+class OutboxMixin:
+    """Outbox событий для Redis Stream (SPEC-0008 G-5, SPEC-0018 G-5): таблицы
+    ``outbox`` и ``meta``; порядок публикации — ``seq``."""
+
+    def session(self) -> AbstractContextManager[sqlite3.Connection]:  # pragma: no cover
+        raise NotImplementedError
+
+    @staticmethod
+    def _ensure_outbox_schema(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS outbox (
+                seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id        TEXT NOT NULL UNIQUE,
+                event_json      TEXT NOT NULL,
+                created_at      TEXT NOT NULL,
+                attempts        INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL,
+                delivered_at    TEXT,
+                last_error      TEXT
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox (delivered_at, seq)")
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+    # ------------------------------------------------------------------ #
+    # Outbox
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _enqueue(conn: sqlite3.Connection, event_id: str, event_json: str, now: str) -> None:
+        conn.execute(
+            "INSERT OR IGNORE INTO outbox (event_id, event_json, created_at, next_attempt_at)"
+            " VALUES (?, ?, ?, ?)",
+            (event_id, event_json, now, now),
+        )
+
+    def enqueue_events(
+        self, events: Sequence[tuple[str, str]], now: str, meta: dict[str, str] | None = None
+    ) -> None:
+        """События ``(event_id, json)`` в outbox и курсоры ``meta`` — одной транзакцией."""
+        with self.session() as conn:
+            conn.execute("BEGIN TRANSACTION;")
+            try:
+                for event_id, event_json in events:
+                    self._enqueue(conn, event_id, event_json, now)
+                for key, value in (meta or {}).items():
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def due_events(self, now: str, limit: int = 100) -> list[tuple[int, str, str, int]]:
+        """Недоставленные события по порядку: ``(seq, event_id, json, попыток)``.
+
+        Выдаются подряд с самого раннего; если оно ещё ждёт повтора, не выдаётся
+        ничего — порядок публикации сохраняется (итог — после своего сигнала).
+        """
+        with self.session() as conn:
+            rows = conn.execute(
+                "SELECT seq, event_id, event_json, attempts, next_attempt_at FROM outbox"
+                " WHERE delivered_at IS NULL ORDER BY seq LIMIT ?",
+                (limit,),
+            ).fetchall()
+        if not rows or str(rows[0][4]) > now:
+            return []
+        return [(int(r[0]), str(r[1]), str(r[2]), int(r[3])) for r in rows]
+
+    def mark_delivered(self, seq: int, now: str) -> None:
+        with self.session() as conn:
+            conn.execute(
+                "UPDATE outbox SET delivered_at = ?, attempts = attempts + 1, last_error = NULL"
+                " WHERE seq = ?",
+                (now, seq),
+            )
+            conn.commit()
+
+    def defer_event(self, seq: int, error: str, next_attempt_at: str) -> None:
+        with self.session() as conn:
+            conn.execute(
+                "UPDATE outbox SET attempts = attempts + 1, last_error = ?, next_attempt_at = ?"
+                " WHERE seq = ?",
+                (error[:500], next_attempt_at, seq),
+            )
+            conn.commit()
+
+    def outbox_backlog(self) -> int:
+        with self.session() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM outbox WHERE delivered_at IS NULL").fetchone()
+        return int(row[0])
+
+    def purge_outbox_before(self, cutoff: str) -> None:
+        """Доставленные события старше ``cutoff`` (срок хранения потока)."""
+        with self.session() as conn:
+            conn.execute(
+                "DELETE FROM outbox WHERE delivered_at IS NOT NULL AND created_at < ?", (cutoff,)
+            )
+            conn.commit()
+
+    def get_meta(self, key: str) -> str | None:
+        with self.session() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return None if row is None else str(row[0])
+
+    def meta_items(self) -> dict[str, str]:
+        """Все курсоры ``meta`` одним чтением."""
+        with self.session() as conn:
+            rows = conn.execute("SELECT key, value FROM meta").fetchall()
+        return {str(r[0]): str(r[1]) for r in rows}
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.session() as conn:
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
+            conn.commit()
+
+
+class SignalRepository(OutboxMixin):
     """Сигналы и outbox событий для робота (SPEC-0008): ``_sqlite/_signals.sqlite3``.
 
     ``signals`` — выданные сигналы и их итог проверки; ``outbox`` — события в
@@ -1764,22 +1917,7 @@ class SignalRepository:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_signals_status ON signals (status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_signals_window ON signals (window_to)")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS outbox (
-                seq             INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_id        TEXT NOT NULL UNIQUE,
-                event_json      TEXT NOT NULL,
-                created_at      TEXT NOT NULL,
-                attempts        INTEGER NOT NULL DEFAULT 0,
-                next_attempt_at TEXT NOT NULL,
-                delivered_at    TEXT,
-                last_error      TEXT
-            )
-            """
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox (delivered_at, seq)")
-        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        OutboxMixin._ensure_outbox_schema(conn)
 
     # ------------------------------------------------------------------ #
     # Сигналы
@@ -1968,74 +2106,6 @@ class SignalRepository:
             ).fetchall()
         return [(str(r[0]), None if r[1] is None else str(r[1]), int(r[2])) for r in rows]
 
-    # ------------------------------------------------------------------ #
-    # Outbox
-    # ------------------------------------------------------------------ #
-    @staticmethod
-    def _enqueue(conn: sqlite3.Connection, event_id: str, event_json: str, now: str) -> None:
-        conn.execute(
-            "INSERT OR IGNORE INTO outbox (event_id, event_json, created_at, next_attempt_at)"
-            " VALUES (?, ?, ?, ?)",
-            (event_id, event_json, now, now),
-        )
-
-    def enqueue_events(
-        self, events: Sequence[tuple[str, str]], now: str, meta: dict[str, str] | None = None
-    ) -> None:
-        """События ``(event_id, json)`` в outbox и курсоры ``meta`` — одной транзакцией."""
-        with self.session() as conn:
-            conn.execute("BEGIN TRANSACTION;")
-            try:
-                for event_id, event_json in events:
-                    self._enqueue(conn, event_id, event_json, now)
-                for key, value in (meta or {}).items():
-                    conn.execute(
-                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value)
-                    )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-
-    def due_events(self, now: str, limit: int = 100) -> list[tuple[int, str, str, int]]:
-        """Недоставленные события по порядку: ``(seq, event_id, json, попыток)``.
-
-        Выдаются подряд с самого раннего; если оно ещё ждёт повтора, не выдаётся
-        ничего — порядок публикации сохраняется (итог — после своего сигнала).
-        """
-        with self.session() as conn:
-            rows = conn.execute(
-                "SELECT seq, event_id, event_json, attempts, next_attempt_at FROM outbox"
-                " WHERE delivered_at IS NULL ORDER BY seq LIMIT ?",
-                (limit,),
-            ).fetchall()
-        if not rows or str(rows[0][4]) > now:
-            return []
-        return [(int(r[0]), str(r[1]), str(r[2]), int(r[3])) for r in rows]
-
-    def mark_delivered(self, seq: int, now: str) -> None:
-        with self.session() as conn:
-            conn.execute(
-                "UPDATE outbox SET delivered_at = ?, attempts = attempts + 1, last_error = NULL"
-                " WHERE seq = ?",
-                (now, seq),
-            )
-            conn.commit()
-
-    def defer_event(self, seq: int, error: str, next_attempt_at: str) -> None:
-        with self.session() as conn:
-            conn.execute(
-                "UPDATE outbox SET attempts = attempts + 1, last_error = ?, next_attempt_at = ?"
-                " WHERE seq = ?",
-                (error[:500], next_attempt_at, seq),
-            )
-            conn.commit()
-
-    def outbox_backlog(self) -> int:
-        with self.session() as conn:
-            row = conn.execute("SELECT COUNT(*) FROM outbox WHERE delivered_at IS NULL").fetchone()
-        return int(row[0])
-
     def purge_before(self, cutoff: str) -> None:
         """Хранение 90 суток: сигналы с итогом и доставленные события старше ``cutoff``."""
         with self.session() as conn:
@@ -2047,12 +2117,35 @@ class SignalRepository:
             )
             conn.commit()
 
-    def get_meta(self, key: str) -> str | None:
-        with self.session() as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-        return None if row is None else str(row[0])
 
-    def set_meta(self, key: str, value: str) -> None:
-        with self.session() as conn:
-            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
-            conn.commit()
+class BarsRepository(OutboxMixin):
+    """Outbox потока кластерных баров (SPEC-0018): ``_sqlite/_bars.sqlite3``.
+
+    ``outbox`` — записи ``cluster.bars`` по порядку ``seq``; ``meta`` — курсоры
+    ``prelim:{ticker}:{tf}`` и ``final:{ticker}:{tf}``. Записи баров и сдвиг
+    курсора — одной транзакцией (:meth:`OutboxMixin.enqueue_events`).
+    """
+
+    def __init__(self, repo_path: Path) -> None:
+        sqlite_dir = repo_path / "_sqlite"
+        sqlite_dir.mkdir(parents=True, exist_ok=True)
+        self._db_path = sqlite_dir / "_bars.sqlite3"
+
+    @contextmanager
+    def session(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self._db_path, timeout=30)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=FULL;")  # запись не должна теряться (G-5)
+            conn.execute("PRAGMA busy_timeout=15000;")
+            self._ensure_outbox_schema(conn)
+            yield conn
+        finally:
+            conn.close()
+
+    def exists(self) -> bool:
+        return self._db_path.exists()
+
+    def purge_before(self, cutoff: str) -> None:
+        """Срок хранения ``cluster.bars``: доставленные записи старше ``cutoff``."""
+        self.purge_outbox_before(cutoff)

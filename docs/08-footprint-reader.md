@@ -189,11 +189,16 @@ Redis Stream `cluster.events`, а функции ниже — для анали�
 
 ## 8.3.3. Кластерные бары ([SPEC-0017](specs/0017-cluster-bars.md))
 
-`reader.get_cluster_bars(config, repo, ticker, start, end, timeframe, now)` —
-закрытые бары с `open_time ∈ [start, end)` на тех же тиках `load_ticks`, что
-и `get_candles` (OHLCV и дельта бара равны свече). Бар закрыт, когда
-`open_time + tf + batch.flush_interval_sec ≤ now`. Сетка — UTC от эпохи, как
-свечи робота.
+`reader.get_cluster_bars(config, repo, ticker, start, end, timeframe, now,
+closed_by=None)` — закрытые бары с `open_time ∈ [start, end)` на тех же тиках
+`load_ticks`, что и `get_candles` (OHLCV и дельта бара равны свече). Бар
+закрыт, когда `open_time + tf ≤ closed_by`; по умолчанию `closed_by = now −
+batch.flush_interval_sec` (API), поток `cluster.bars` передаёт водяной знак
+записи коллектора (SPEC-0018). `get_cluster_bars_multi` строит несколько
+таймфреймов из одного чтения тиков. Сетка — UTC от эпохи, как свечи робота.
+`uid` бара — из `instrument_uids` по `secid` (SPEC-0018 G-8), без сети;
+`cluster_bars.bar_resource` — элемент ответа `/bars` и поле `bar` записи
+потока (один объект).
 
 Чистый модуль `cluster_bars` (без ввода-вывода) — один код для API, потока
 `cluster.bars` (SPEC-0018) и пересчёта истории:

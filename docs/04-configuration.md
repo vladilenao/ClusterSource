@@ -55,6 +55,13 @@ check-jsonschema --schemafile docs/contracts/schemas/config.schema.json config.y
 | `bars.min_body_levels` | integer | `1` | `bars.min_body_levels` | `cluster_bars.classify` | Тело меньше — доджи, метка `NONE` |
 | `bars.super_min_gap_levels` | integer | `1` | `bars.super_min_gap_levels` | `cluster_bars.classify` | Минимальная дырка (уровней между POC и телом) супер-бара |
 | `bars.poc_tie` | string | `nearest_to_body` | `bars.poc_tie` | `cluster_bars.classify` | Ничья POC: ближе к телу, затем к середине тела, симметричная — `NONE`; другого значения в `bars-v1` нет |
+| `bars.stream.enabled` | boolean | `false` | `bars.stream.enabled` | `main.amain` | Поток кластерных баров `cluster.bars` в Redis ([SPEC-0018](specs/0018-cluster-bars-stream.md)); соединение — `signals.redis` (`host`, `port`, `db`), пароль — `CLUSTER_SOURCE_REDIS_PASSWORD`; `signals.enabled` не нужен |
+| `bars.stream.stream` | string | `cluster.bars` | `bars.stream.stream` | `BarStream` | Имя Redis Stream ([AsyncAPI](contracts/asyncapi/cluster-source-events.asyncapi.yaml), канал `clusterBars`) |
+| `bars.stream.retention_days` | integer | `7` | `bars.stream.retention_days` | `BarStream` | Ежесуточный `XTRIM MINID` и чистка outbox `_bars.sqlite3` |
+| `bars.stream.instruments` | list | `[]` | `bars.stream.instruments` | `BarStream` | `id` из `tickers`; пусто — все инструменты `config.yaml` |
+| `bars.stream.settle_sec` | number | `2` | `bars.stream.settle_sec` | `BarStream` | Бар готов к `preliminary`, когда коллектор записал всё, что пришло до закрытия бара + столько секунд (G-6) |
+| `bars.stream.catch_up_hours` | number | `24` | `bars.stream.catch_up_hours` | `BarStream` | Догон `preliminary` после простоя не глубже |
+| `bars.stream.final_horizon_days` | number | `3` | `bars.stream.final_horizon_days` | `BarStream` | Дольше бар ревизию `final` не ждёт (`BARS_FINAL_EXPIRED`) |
 | `keep_awake` | boolean | `true` | `keep_awake` | `main` | macOS: запрещать сон по простою, пока работает процесс (`caffeinate -i -w PID`, [SPEC-0010](specs/0010-keep-awake.md)) |
 | `tickers` | array | `[]` | `instruments` | все компоненты | Список инструментов (4.3) |
 

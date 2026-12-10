@@ -8,7 +8,9 @@
 * :func:`classify` — метка типа и силы, дырка, супер-бар, эффект и место дельты
   по footprint одного бара (G-2, G-3);
 * :func:`bar_quality` — качество и ревизия бара по отметкам минут, вердиктам
-  сверки и дня.
+  сверки и дня;
+* :func:`bar_resource` — элемент ``bars`` ответа ``/api/v1/bars`` и поле ``bar``
+  записи ``cluster.bars`` (SPEC-0018 G-1): один объект для API и потока.
 
 Все сравнения — по целым номерам уровней, без допусков.
 """
@@ -17,10 +19,11 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import numpy as np
 import pandas as pd
+from yarl import URL
 
 #: Таймфреймы баров → минуты (те же, что у ``/candles``).
 TF_MINUTES: dict[str, int] = {"1m": 1, "5m": 5, "15m": 15, "1h": 60}
@@ -254,55 +257,58 @@ def build_footprints(
         return []
     df = ticks.sort_values("timestamp", kind="stable").reset_index(drop=True)
     ts = pd.to_datetime(df["timestamp"], utc=True)
-    t_idx = (df["price"].astype(float) / tick_size).round().astype(np.int64)
-    direction = df["direction"].astype(str).str.upper()
-    volume = df["volume"].astype(np.int64)
-    frame = pd.DataFrame(
-        {
-            # SPEC-0017 G-4: сетка от эпохи — как CandleScheduler._floor робота и /candles.
-            "bar": ts.dt.floor(f"{TF_MINUTES[tf]}min"),
-            "t": t_idx,
-            "k": t_idx // level_step_ticks,
-            "volume": volume,
-            "buy": np.where(direction == "BUY", volume, 0),
-            "sell": np.where(direction == "SELL", volume, 0),
-        }
+    t = (df["price"].astype(float) / tick_size).round().to_numpy(dtype=np.int64)
+    direction = df["direction"].astype(str).str.upper().to_numpy()
+    volume = df["volume"].to_numpy(dtype=np.int64)
+    buy = np.where(direction == "BUY", volume, 0)
+    sell = np.where(direction == "SELL", volume, 0)
+    # SPEC-0017 G-4: сетка от эпохи — как CandleScheduler._floor робота и /candles.
+    # Тики отсортированы по времени, поэтому бары — подряд идущие отрезки массива;
+    # агрегаты считаются reduceat (SPEC-0018 G-6: 56 инструментов × 3 tf за секунды).
+    span_ns = TF_MINUTES[tf] * 60 * 1_000_000_000
+    bar_ns = (ts.to_numpy(dtype="datetime64[ns]").astype(np.int64) // span_ns) * span_ns
+    starts = np.flatnonzero(np.r_[True, bar_ns[1:] != bar_ns[:-1]])
+    ends = np.r_[starts[1:], len(bar_ns)] - 1
+    t_open, t_close = t[starts], t[ends]
+    t_high = np.maximum.reduceat(t, starts)
+    t_low = np.minimum.reduceat(t, starts)
+    vol_sum = np.add.reduceat(volume, starts)
+    buy_sum = np.add.reduceat(buy, starts)
+    sell_sum = np.add.reduceat(sell, starts)
+
+    # Уровни: (бар, уровень) → покупки, продажи; только уровни со сделками со стороной.
+    bar_idx = np.repeat(np.arange(len(starts)), ends - starts + 1)
+    k = t // level_step_ticks
+    order = np.lexsort((k, bar_idx))
+    cell_bar, cell_k = bar_idx[order], k[order]
+    cell_starts = np.flatnonzero(
+        np.r_[True, (cell_bar[1:] != cell_bar[:-1]) | (cell_k[1:] != cell_k[:-1])]
     )
-    ohlc = frame.groupby("bar", sort=True).agg(
-        t_open=("t", "first"),
-        t_high=("t", "max"),
-        t_low=("t", "min"),
-        t_close=("t", "last"),
-        volume=("volume", "sum"),
-        buy=("buy", "sum"),
-        sell=("sell", "sum"),
-    )
-    cells = frame.groupby(["bar", "k"], sort=True)[["buy", "sell"]].sum()
-    levels: dict[pd.Timestamp, dict[int, tuple[float, float]]] = {}
-    for (bar, k), buy, sell in zip(cells.index, cells["buy"], cells["sell"], strict=True):
-        if buy or sell:
-            levels.setdefault(bar, {})[int(k)] = (float(buy), float(sell))
+    cell_buy = np.add.reduceat(buy[order], cell_starts)
+    cell_sell = np.add.reduceat(sell[order], cell_starts)
+    levels: list[dict[int, tuple[float, float]]] = [{} for _ in starts]
+    for i, b, s in zip(cell_starts.tolist(), cell_buy.tolist(), cell_sell.tolist(), strict=True):
+        if b or s:
+            levels[int(cell_bar[i])][int(cell_k[i])] = (float(b), float(s))
+
     out: list[RawBar] = []
-    cols = {c: ohlc[c].to_numpy(dtype=np.int64) for c in ohlc.columns}
-    for i, bar in enumerate(ohlc.index):
-        stamp = pd.Timestamp(bar)
-        t_open, t_high = int(cols["t_open"][i]), int(cols["t_high"][i])
-        t_low, t_close = int(cols["t_low"][i]), int(cols["t_close"][i])
+    for i in range(len(starts)):
+        o, h, lo, c = int(t_open[i]), int(t_high[i]), int(t_low[i]), int(t_close[i])
         out.append(
             RawBar(
-                open_time=stamp.to_pydatetime(),
-                open=float(t_open) * tick_size,
-                high=float(t_high) * tick_size,
-                low=float(t_low) * tick_size,
-                close=float(t_close) * tick_size,
-                volume=int(cols["volume"][i]),
-                delta=int(cols["buy"][i]) - int(cols["sell"][i]),
+                open_time=pd.Timestamp(int(bar_ns[starts[i]]), tz="UTC").to_pydatetime(),
+                open=float(o) * tick_size,
+                high=float(h) * tick_size,
+                low=float(lo) * tick_size,
+                close=float(c) * tick_size,
+                volume=int(vol_sum[i]),
+                delta=int(buy_sum[i]) - int(sell_sum[i]),
                 footprint=Footprint(
-                    open_k=t_open // level_step_ticks,
-                    high_k=t_high // level_step_ticks,
-                    low_k=t_low // level_step_ticks,
-                    close_k=t_close // level_step_ticks,
-                    levels=levels.get(stamp, {}),
+                    open_k=o // level_step_ticks,
+                    high_k=h // level_step_ticks,
+                    low_k=lo // level_step_ticks,
+                    close_k=c // level_step_ticks,
+                    levels=levels[i],
                 ),
             )
         )
@@ -350,3 +356,35 @@ def bar_quality(
         else REVISION_PRELIMINARY
     )
     return BarQuality(quality, sorted(reasons), revision)
+
+
+# ---------------------------------------------------------------------- #
+# Представление бара (API и поток)
+# ---------------------------------------------------------------------- #
+def iso(moment: datetime) -> str:
+    """UTC ISO 8601 с микросекундами и ``Z`` — как в API и ``cluster.events``."""
+    moment = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def bar_resource(row: Mapping[str, object]) -> dict[str, object]:
+    """Объект ``ClusterBar`` по записи :func:`reader.get_cluster_bars` (SPEC-0018 G-1).
+
+    Один и тот же объект — элемент ``bars`` ответа ``/api/v1/bars`` и поле ``bar``
+    записи потока ``cluster.bars``: время — строкой ISO с ``Z``, ``_links`` —
+    footprint окна бара.
+    """
+    open_time = row["open_time"]
+    assert isinstance(open_time, datetime)
+    footprint = URL("/api/v1/footprint").with_query(
+        {
+            "instrument": str(row["instrument"]),
+            "minutes": str(TF_MINUTES[str(row["timeframe"])]),
+            "from": iso(open_time),
+        }
+    )
+    return {
+        **row,
+        "open_time": iso(open_time),
+        "_links": {"footprint": {"href": str(footprint)}},
+    }

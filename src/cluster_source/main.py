@@ -18,7 +18,7 @@ import signal
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -32,6 +32,7 @@ from cluster_source import contracts as contracts_mod
 from cluster_source import final as final_mod
 from cluster_source import roll as roll_mod
 from cluster_source import schedule as schedule_mod
+from cluster_source.bars_stream import BarStream
 from cluster_source.collector import DataCollector, InstrumentNotFound
 from cluster_source.config import (
     AppConfig,
@@ -40,7 +41,12 @@ from cluster_source.config import (
     InstrumentType,
 )
 from cluster_source.contracts import contract_of
-from cluster_source.database import IssTapeRepository, MarketDataRepository, SignalRepository
+from cluster_source.database import (
+    BarsRepository,
+    IssTapeRepository,
+    MarketDataRepository,
+    SignalRepository,
+)
 from cluster_source.iss import MSK, HttpIssClient, IssCollector
 from cluster_source.logsetup import setup_logging
 from cluster_source.quality import REASON_BACKLOG, REASON_WRITE_FAILURE
@@ -261,6 +267,42 @@ async def _resolve_figis(
     return resolved, tickers, uids, not_found
 
 
+def save_uids(
+    repos: Mapping[str, MarketDataRepository],
+    entries: Iterable[tuple[str, str, str, str | None]],
+) -> None:
+    """SPEC-0018 G-8: ``(хранилище, secid, uid, figi)`` → ``instrument_uids``.
+
+    ``uid`` у тикера биржи не меняется; если провайдер вернул другой —
+    перезапись и ``UID_CHANGED``.
+    """
+    now = datetime.now(UTC).isoformat()
+    for name, secid, uid, figi in entries:
+        repo = repos.get(name)
+        if repo is None or not secid or not uid:
+            continue
+        previous = repo.save_uid(secid, uid, figi, now)
+        if previous is not None:
+            logger.warning("UID_CHANGED %s %s: %s → %s", name, secid, previous, uid)
+
+
+def save_contract_uids(
+    config: AppConfig,
+    repos: Mapping[str, MarketDataRepository],
+    futures: Mapping[str, FuturesMeta],
+) -> None:
+    """SPEC-0018 G-8: ``uid`` всех контрактов непрерывных фьючерсов (и истёкших) —
+    для баров прошлых дней; справочник уже запрошен для хранилищ контрактов."""
+    entries = [
+        (instrument.storage_name, meta.ticker, meta.uid, meta.figi)
+        for instrument in config.instruments
+        if instrument.is_continuous
+        for meta in roll_mod.contracts_of(instrument, futures.values())
+        if meta.uid
+    ]
+    save_uids(repos, entries)
+
+
 async def _log_stream_limits(services: Any) -> None:
     """Пишет в лог лимит stream-соединений котировок из тарифа (SPEC-0009)."""
     try:
@@ -318,6 +360,19 @@ def make_connection_factory(
                 uids.clear()
                 uids.update(resolved_uids)
                 not_found[:] = missing
+                if repos is not None:
+                    try:  # SPEC-0018 G-8: соответствие secid → uid для баров
+                        await asyncio.to_thread(
+                            save_uids,
+                            repos,
+                            [
+                                (n, tickers[n], u, figis.get(n))
+                                for n, u in uids.items()
+                                if n in tickers
+                            ],
+                        )
+                    except Exception as exc:  # noqa: BLE001 - стрим важнее
+                        logger.warning("Не удалось сохранить uid инструментов: %s", exc)
             if not figis:
                 raise RuntimeError("ни один инструмент не разрешён в FIGI")
             if len(figis) > MAX_SUBSCRIPTIONS_PER_STREAM:
@@ -716,12 +771,18 @@ async def amain(config: AppConfig) -> int:
     storage_collectors: dict[str, DataCollector] = {}
     storage_tasks: list[asyncio.Task[None]] = []
     state: dict[str, AppConfig] = {"config": config}
+
+    async def contracts_and_storages() -> list[Instrument]:
+        futures = await fetch_all_futures(config)
+        try:  # SPEC-0018 G-8: uid контрактов для баров прошлых дней
+            await asyncio.to_thread(save_contract_uids, config, repos, futures)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Не удалось сохранить uid контрактов: %s", exc)
+        return await resolve_contract_storages(config, repos, futures, datetime.now(UTC).date())
+
     try:
         startup_storages = await asyncio.wait_for(
-            resolve_contract_storages(
-                config, repos, await fetch_all_futures(config), datetime.now(UTC).date()
-            ),
-            timeout=STORAGES_TIMEOUT_SEC,
+            contracts_and_storages(), timeout=STORAGES_TIMEOUT_SEC
         )
     except ValueError:
         raise  # конфликт с явным futures_contract — ошибка конфига (SPEC-0014 A-8)
@@ -802,6 +863,17 @@ async def amain(config: AppConfig) -> int:
 
         signal_tasks = [engine.run(), engine.verify_loop(), publisher.run(), signal_norms()]
 
+    if config.bars.stream.enabled:
+        # SPEC-0018: поток cluster.bars; только читает SQLite, коллектор не ждёт (G-7).
+        by_name = {c.instrument.storage_name: c for c in collectors}
+        bar_stream = BarStream(
+            config,
+            {i.storage_name: repos[i.storage_name] for i in config.instruments},
+            BarsRepository(config.storage_root),
+            lambda name: by_name[name].flushed_through if name in by_name else None,
+        )
+        signal_tasks.append(bar_stream.run())
+
     stop_event = asyncio.Event()
 
     def _on_signal() -> None:
@@ -851,9 +923,7 @@ async def amain(config: AppConfig) -> int:
                 api_server.invalidate_baseline()
         # SPEC-0014: окна хранилищ контрактов сдвигаются (экспирация, новый контракт).
         try:
-            storages = await resolve_contract_storages(
-                config, repos, await fetch_all_futures(config), datetime.now(UTC).date()
-            )
+            storages = await contracts_and_storages()
             await apply_storages(storages)
             start_background_refresh()
         except Exception as exc:  # noqa: BLE001

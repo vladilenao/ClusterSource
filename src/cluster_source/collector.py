@@ -181,6 +181,9 @@ class DataCollector:
         self._pending_oi: list[tuple[datetime, int]] = []
         #: SPEC-0008 G-2: разветвление потока для детекторов сигналов (не блокирует).
         self.tick_listener: Callable[[str, Tick], None] | None = None
+        #: SPEC-0018: начало последней успешной записи пакета, при которой очередь
+        #: была пуста, — всё, что стрим доставил раньше, уже в SQLite.
+        self.flushed_through: datetime | None = None
 
     def on_stream_opened(self) -> None:
         """Стрим (пере)открыт: сделки до этого момента не получены.
@@ -341,13 +344,19 @@ class DataCollector:
 
             now = loop.time()
             if len(buffer) >= batch_size or now >= deadline:
-                await self._flush(buffer)
+                # SPEC-0018 G-6: водяной знак — только если в пакете всё, что доставлено.
+                drained = self._queue.empty()
+                started = self._now()
+                if await self._flush(buffer) and drained:
+                    self.flushed_through = started
                 buffer.clear()
                 deadline = now + interval
 
         await self._flush(buffer)
 
-    async def _flush(self, buffer: list[Tick]) -> None:
+    async def _flush(self, buffer: list[Tick]) -> bool:
+        """Пишет пакет и отметки; ``False`` — пакет тиков не записан."""
+        written = True
         if buffer:
             try:
                 await asyncio.to_thread(
@@ -356,6 +365,7 @@ class DataCollector:
                 )
                 self.quality.end(REASON_WRITE_FAILURE, self._now())
             except Exception as exc:
+                written = False
                 logger.error("Ошибка флаша консьюмера: %s", exc)
                 # SPEC-0004: пакет потерян — его минуты и время до успешной записи DEGRADED.
                 first = min(t.timestamp for t in buffer)
@@ -387,6 +397,7 @@ class DataCollector:
                 logger.error("Ошибка сохранения отметок дней: %s", exc)
                 for day, reason in marks.items():
                     self._pending_marks.setdefault(day, reason)
+        return written
 
     async def run(self) -> None:
         """Работает консьюмер до :meth:`shutdown` или отмены задачи.

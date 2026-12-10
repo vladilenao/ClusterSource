@@ -660,6 +660,7 @@ async def test_api_bars(env: tuple[Env, Any]) -> None:
         "DU1", "D", "U", 1)  # fmt: skip
     assert (first["gap_levels"], first["super"], first["poc_price"]) == (4, True, 300.0)
     assert (first["quality"], first["revision"], first["secid"]) == ("ok", "preliminary", "SBER")
+    assert first["uid"] is None  # SPEC-0018 G-8: соответствие secid → uid не сохранено
     assert first["_links"]["footprint"]["href"].startswith("/api/v1/footprint?instrument=SBER")
     assert second["label"] == "SD2"
     links = body["_links"]
@@ -787,3 +788,31 @@ async def test_api_reads_off_loop(cfg: AppConfig, monkeypatch: pytest.MonkeyPatc
     assert len(lags) > 50 and max(lags) < 0.2
     slow = [r.getMessage() for r in caplog.records if "API_SLOW" in r.getMessage()]
     assert slow and slow[0].startswith("API_SLOW GET /api/v1/candles ") and "?" not in slow[0]
+
+
+async def test_stream_bar_equals_api_bar(env: tuple[Env, Any]) -> None:
+    """SPEC-0018 A-1, A-8 (G-1, G-8): поле bar записи cluster.bars — тот же объект, что
+    элемент bars ответа /api/v1/bars (включая uid и _links)."""
+    from cluster_source import cluster_bars
+    from cluster_source.signals import events as ev
+
+    state, client = env
+    repo = state.repos["SBER"]
+    repo.save_uid("SBER", "e6123145-9665-43e0-8413-cd61b8aa9b13", "BBG004730N88", "x")
+    t = T0.replace(minute=30, second=0)
+    s = timedelta(seconds=10)
+    repo.insert_ticks([tick_row(t, 300.05, 2, "BUY"), tick_row(t + s, 300.0, 40, "SELL"),
+                       tick_row(t + timedelta(minutes=6), 300.15, 6, "SELL")])  # fmt: skip
+    window = {"from": t.isoformat(), "to": (t + timedelta(minutes=10)).isoformat()}
+    status, body = await get(client, "/api/v1/bars", instrument="SBER", tf="5m", **window)
+    assert status == 200
+    check(body, "Bars")
+    rows = reader.get_cluster_bars(state.cfg, repo, "SBER", t, t + timedelta(minutes=10), "5m",
+                                   state.now[0])  # fmt: skip
+    streamed = [
+        json.loads(ev.to_fields(ev.bar_event(cluster_bars.bar_resource(row),
+                                             t + timedelta(minutes=5)))["bar"])
+        for row in rows
+    ]  # fmt: skip
+    assert streamed == body["bars"] and len(streamed) == 2
+    assert body["bars"][0]["uid"] == "e6123145-9665-43e0-8413-cd61b8aa9b13"

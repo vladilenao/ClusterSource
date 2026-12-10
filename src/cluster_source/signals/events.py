@@ -20,6 +20,8 @@ SOURCE = "cluster_source"
 CATEGORY_SIGNAL = "signal"
 CATEGORY_RESULT = "signal_result"
 CATEGORY_QUALITY = "data_quality"
+#: SPEC-0018: запись потока ``cluster.bars``.
+CATEGORY_BAR = "cluster_bar"
 
 SIGNAL_CONFIRMED = "signal_confirmed"
 SIGNAL_REVOKED = "signal_revoked"
@@ -97,6 +99,28 @@ def quality_event(
     )
     if kind == DATA_DEGRADED:
         event["reasons"] = reasons
+    return event
+
+
+def bar_event(bar: dict[str, Any], close_time: datetime) -> Event:
+    """Запись ``cluster.bars`` (SPEC-0018): конверт + ``bar`` — объект ``ClusterBar``.
+
+    ``bar`` — результат :func:`cluster_bars.bar_resource` (тот же объект, что в
+    ``/api/v1/bars``, G-1); плоские поля дублируют ключ бара; ``uid`` — только если
+    известен (поля Stream — строки, ``null`` не передаётся). ``event_id`` — от
+    ``{timeframe}/{open_time}/{revision}/{classifier_version}`` (G-4).
+    """
+    key = "/".join(
+        str(bar[name]) for name in ("timeframe", "open_time", "revision", "classifier_version")
+    )
+    event = envelope(
+        CATEGORY_BAR, CATEGORY_BAR, str(bar["instrument"]), str(bar["secid"]), close_time, key
+    )
+    if bar.get("uid"):
+        event["uid"] = bar["uid"]
+    for name in ("timeframe", "open_time", "revision", "classifier_version"):
+        event[name] = bar[name]
+    event["bar"] = bar
     return event
 
 

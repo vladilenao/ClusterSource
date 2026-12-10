@@ -1018,6 +1018,7 @@ def futures_from_sdk(items: Iterable[Any]) -> dict[str, FuturesMeta]:
             expiration=exp,
             figi=str(getattr(item, "figi", "") or ""),
             last_trade=_last_trade(_as_date(getattr(item, "last_trade_date", None)), exp),
+            uid=str(getattr(item, "uid", "") or ""),
         )
     return metas
 
@@ -1047,5 +1048,6 @@ async def _fetch_futures_rest(session: aiohttp.ClientSession, token: str) -> dic
             expiration=exp,
             figi=str(item.get("figi", "") or ""),
             last_trade=_last_trade(_as_date(item.get("lastTradeDate")), exp),
+            uid=str(item.get("uid", "") or ""),
         )
     return metas

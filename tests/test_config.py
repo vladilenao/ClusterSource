@@ -124,3 +124,31 @@ def test_bars_config(tmp_path: Path) -> None:
         path.write_text(SAMPLE + f"bars:\n  {bad}\n", encoding="utf-8")
         with pytest.raises(ValueError, match="bars"):
             AppConfig.from_yaml(path)
+
+
+def test_bars_stream_config(tmp_path: Path) -> None:
+    """SPEC-0018 A-10 (G-9): секция bars.stream — выключена по умолчанию, значения и ошибки."""
+    path = tmp_path / "config.yaml"
+    path.write_text(SAMPLE, encoding="utf-8")
+    stream = AppConfig.from_yaml(path).bars.stream
+    assert (stream.enabled, stream.stream, stream.retention_days, stream.instruments) == (
+        False, "cluster.bars", 7, ())  # fmt: skip
+    assert (stream.settle_sec, stream.catch_up_hours, stream.final_horizon_days) == (2.0, 24.0, 3.0)
+    path.write_text(
+        SAMPLE + "bars:\n  stream:\n    enabled: true\n    retention_days: 3\n"
+        "    instruments: [Si]\n    settle_sec: 1.5\n",
+        encoding="utf-8",
+    )
+    stream = AppConfig.from_yaml(path).bars.stream
+    assert (stream.enabled, stream.retention_days, stream.instruments, stream.settle_sec) == (
+        True, 3, ("Si",), 1.5)  # fmt: skip
+    for bad in (
+        "retention_days: 0",
+        "instruments: [GAZP]",
+        "settle_sec: -1",
+        "final_horizon_days: -1",
+        "stream: ''",
+    ):
+        path.write_text(SAMPLE + f"bars:\n  stream:\n    {bad}\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            AppConfig.from_yaml(path)

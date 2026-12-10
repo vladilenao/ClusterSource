@@ -178,3 +178,38 @@ async def test_consumer_batches_by_interval(share_config: AppConfig) -> None:
     collector._running = False
     await consumer
     assert calls == [5]
+
+
+async def test_flushed_through(share_config: AppConfig) -> None:
+    """SPEC-0018 A-6 (G-6): водяной знак записи двигается только после успешной записи
+    пакета, начатой при пустой очереди; ошибка записи его не двигает."""
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from cluster_source.config import BatchConfig
+
+    clock = [datetime(2026, 10, 13, 7, 0, 5, tzinfo=UTC)]
+    repo = MarketDataRepository(share_config.storage_root, share_config.instruments[0])
+    collector = DataCollector(share_config, share_config.instruments[0], repo,
+                              now=lambda: clock[0])  # fmt: skip
+    instrument = share_config.instruments[0]
+    assert collector.flushed_through is None
+    # В очереди два тика: консьюмер возьмёт один, пакет начнётся при непустой очереди.
+    collector._queue.put_nowait(_to_dto(_trade(100.0, "1"), instrument))
+    collector._queue.put_nowait(_to_dto(_trade(100.0, "2"), instrument))
+    collector._config = replace(share_config, batch=BatchConfig(flush_interval_sec=0.0,
+                                                                  batch_size=1))  # fmt: skip
+    collector._running = False
+    await collector._consumer()
+    assert repo.count_hot() == 2
+    assert collector.flushed_through == clock[0]  # последний пакет — при пустой очереди
+
+    clock[0] += timedelta(seconds=5)
+
+    def broken(_rows: Any) -> None:
+        raise OSError("disk full")
+
+    repo.insert_ticks = broken  # type: ignore[method-assign]
+    collector._queue.put_nowait(_to_dto(_trade(101.0, "3"), instrument))
+    await collector._consumer()
+    assert collector.flushed_through == clock[0] - timedelta(seconds=5)  # не сдвинулся

@@ -11,6 +11,9 @@
   событий сохраняется; сбор и детекторы Redis не ждут;
 * раз в сутки — точный ``XTRIM MINID`` (время Redis − ``retention_days``),
   ``MAXLEN`` не применяется; из outbox удаляется доставленное старше срока.
+
+Отправку outbox → Redis делает :class:`OutboxPublisher`; им же пользуется поток
+кластерных баров ``cluster.bars`` (SPEC-0018 G-5) со своей базой и сроком.
 """
 
 from __future__ import annotations
@@ -64,6 +67,96 @@ def _redis_moment(value: Any) -> datetime:
     return datetime.fromtimestamp(int(seconds) + int(micros) / 1_000_000, tz=UTC)
 
 
+class PurgeableOutbox(Protocol):
+    """Outbox с чисткой по сроку хранения потока."""
+
+    def due_events(self, now: str, limit: int = 100) -> list[tuple[int, str, str, int]]: ...
+    def mark_delivered(self, seq: int, now: str) -> None: ...
+    def defer_event(self, seq: int, error: str, next_attempt_at: str) -> None: ...
+    def outbox_backlog(self) -> int: ...
+    def purge_before(self, cutoff: str) -> None: ...
+
+
+class OutboxPublisher:
+    """Outbox → Redis Stream по порядку ``seq`` (SPEC-0008 G-5, SPEC-0018 G-5).
+
+    ``published_at`` — ``Redis TIME`` перед ``XADD``; ошибка — повтор не раньше
+    1 с с удвоением до 60 с, порядок сохраняется; раз в сутки — точный
+    ``XTRIM MINID`` по времени Redis и чистка outbox старше ``retention_days``.
+    """
+
+    def __init__(
+        self,
+        repo: PurgeableOutbox,
+        stream: str,
+        retention_days: int,
+        client: Callable[[], RedisLike],
+        *,
+        now: Callable[[], datetime],
+        failure_marker: str,
+    ) -> None:
+        self._repo = repo
+        self._stream = stream
+        self._retention_days = retention_days
+        self._client = client
+        self._now = now
+        self._marker = failure_marker
+        self._last_trim: datetime | None = None
+        self._last_failure_log: datetime | None = None
+
+    async def publish_due(self) -> bool:
+        """Публикует готовые события по порядку; ``False`` — Redis недоступен."""
+        due = await asyncio.to_thread(self._repo.due_events, ev.iso(self._now()))
+        for seq, _event_id, payload, attempts in due:
+            try:
+                client = self._client()
+                event = json.loads(payload)
+                event["published_at"] = ev.iso(_redis_moment(await client.time()))
+                await client.xadd(self._stream, ev.to_fields(event))
+            except Exception as exc:  # noqa: BLE001 - любая ошибка Redis — повтор позже
+                await self._defer(seq, attempts, exc)
+                return False
+            await asyncio.to_thread(self._repo.mark_delivered, seq, ev.iso(self._now()))
+        return True
+
+    async def _defer(self, seq: int, attempts: int, exc: Exception) -> None:
+        now = self._now()
+        delay = min(MAX_BACKOFF_SEC, max(1.0, 2.0**attempts))
+        await asyncio.to_thread(
+            self._repo.defer_event, seq, str(exc), ev.iso(now + timedelta(seconds=delay))
+        )
+        if self._last_failure_log is None or now - self._last_failure_log >= LOG_FAILURE_EVERY:
+            backlog = await asyncio.to_thread(self._repo.outbox_backlog)
+            logger.warning(
+                "%s: %s; в outbox %d событий, повтор через %.0f с",
+                self._marker,
+                exc,
+                backlog,
+                delay,
+            )
+            self._last_failure_log = now
+
+    async def trim_if_due(self) -> None:
+        """Раз в сутки: ``XTRIM MINID`` по времени Redis и чистка outbox старше срока."""
+        now = self._now()
+        if self._last_trim is not None and now - self._last_trim < TRIM_EVERY:
+            return
+        try:
+            client = self._client()
+            current = _redis_moment(await client.time())
+            cutoff = current - timedelta(days=self._retention_days)
+            await client.xtrim(
+                self._stream,
+                minid=f"{int(cutoff.timestamp() * 1000)}-0",
+                approximate=False,
+            )
+            await asyncio.to_thread(self._repo.purge_before, ev.iso(cutoff))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Не удалось выполнить retention %s: %s", self._stream, exc)
+            return
+        self._last_trim = now
+
+
 class EventPublisher:
     """Outbox → Redis Stream; события качества — из ``quality_events`` по курсору."""
 
@@ -85,9 +178,15 @@ class EventPublisher:
         self._factory = client_factory or (lambda: redis_client(config))
         self._client: RedisLike | None = None
         self._now = now
-        self._last_trim: datetime | None = None
-        self._last_failure_log: datetime | None = None
         self._ids = {i.storage_name: i.id for i in config.instruments}
+        self._outbox = OutboxPublisher(
+            signal_repo,
+            self._settings.stream,
+            self._settings.retention_days,
+            self._get_client,
+            now=lambda: self._now(),
+            failure_marker="EVENTS_PUBLISH_FAILED",
+        )
 
     async def run(self) -> None:
         while True:
@@ -144,56 +243,13 @@ class EventPublisher:
     # ------------------------------------------------------------------ #
     async def publish_due(self) -> bool:
         """Публикует готовые события по порядку; ``False`` — Redis недоступен."""
-        due = await asyncio.to_thread(self._repo.due_events, ev.iso(self._now()))
-        for seq, _event_id, payload, attempts in due:
-            try:
-                client = self._get_client()
-                event = json.loads(payload)
-                event["published_at"] = ev.iso(_redis_moment(await client.time()))
-                await client.xadd(self._settings.stream, ev.to_fields(event))
-            except Exception as exc:  # noqa: BLE001 - любая ошибка Redis — повтор позже
-                await self._defer(seq, attempts, exc)
-                return False
-            await asyncio.to_thread(self._repo.mark_delivered, seq, ev.iso(self._now()))
-        return True
+        return await self._outbox.publish_due()
 
     def _get_client(self) -> RedisLike:
         if self._client is None:
             self._client = self._factory()
         return self._client
 
-    async def _defer(self, seq: int, attempts: int, exc: Exception) -> None:
-        now = self._now()
-        delay = min(MAX_BACKOFF_SEC, max(1.0, 2.0**attempts))
-        await asyncio.to_thread(
-            self._repo.defer_event, seq, str(exc), ev.iso(now + timedelta(seconds=delay))
-        )
-        if self._last_failure_log is None or now - self._last_failure_log >= LOG_FAILURE_EVERY:
-            backlog = await asyncio.to_thread(self._repo.outbox_backlog)
-            logger.warning(
-                "EVENTS_PUBLISH_FAILED: %s; в outbox %d событий, повтор через %.0f с",
-                exc,
-                backlog,
-                delay,
-            )
-            self._last_failure_log = now
-
     async def trim_if_due(self) -> None:
         """Раз в сутки: ``XTRIM MINID`` по времени Redis и чистка outbox старше срока."""
-        now = self._now()
-        if self._last_trim is not None and now - self._last_trim < TRIM_EVERY:
-            return
-        try:
-            client = self._get_client()
-            current = _redis_moment(await client.time())
-            cutoff = current - timedelta(days=self._settings.retention_days)
-            await client.xtrim(
-                self._settings.stream,
-                minid=f"{int(cutoff.timestamp() * 1000)}-0",
-                approximate=False,
-            )
-            await asyncio.to_thread(self._repo.purge_before, ev.iso(cutoff))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Не удалось выполнить retention %s: %s", self._settings.stream, exc)
-            return
-        self._last_trim = now
+        await self._outbox.trim_if_due()

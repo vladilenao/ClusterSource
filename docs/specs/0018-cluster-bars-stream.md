@@ -1,6 +1,6 @@
 # SPEC-0018: Поток cluster.bars
 
-**Статус:** Черновик · **Обновлено:** 2026-12-10 · **Зависит от:** SPEC-0001, 0004, 0005, 0006, 0008, 0014, 0016, 0017
+**Статус:** В работе · согласовано 2026-12-10 · **Обновлено:** 2026-12-10 · **Зависит от:** SPEC-0001, 0004, 0005, 0006, 0008, 0014, 0016, 0017
 
 ## Зачем
 
@@ -235,8 +235,10 @@ robot-v1 0-0 MKSTREAM`; pending после рестарта — с `0`, новы
   собраны для `preliminary`; `final:{ticker}:{tf}` — до какого опубликован
   `final`.
 
-Курсор и записи бара в outbox сдвигаются одной транзакцией (как перенос
-событий качества в SPEC-0008).
+Записи и курсоры всех инструментов одного прохода пишутся одной транзакцией
+(как перенос событий качества в SPEC-0008; один `fsync` на проход). Курсор
+`final` ограничен только `final_horizon_days`, не окном догона: иначе бары
+старше догона пропускались бы без `BARS_FINAL_EXPIRED`.
 
 ### Конфигурация
 
@@ -264,18 +266,31 @@ bars:
 - `reader.get_cluster_bars(…, closed_by=None)` — граница закрытия задаётся
   явно (поток — по водяному знаку; API — как раньше,
   `now − flush_interval_sec`); добавлено `uid`.
+  `reader.get_cluster_bars_multi` — несколько таймфреймов из одного чтения
+  тиков (тот же результат по каждому).
+- `cluster_bars.bar_resource(row)` — объект `ClusterBar` для `/bars` и для
+  поля `bar` записи (G-1); `cluster_bars.build_footprints` переписан на
+  `numpy.reduceat` — результат прежний (сверено на случайных данных), сборка
+  втрое быстрее.
 - `bars_stream.BarStream` — фоновая задача `amain`: проход раз в 1 с
-  (`preliminary`) и раз в 30 с (`final`); `bar_event(row)` — конверт.
-- Публикация outbox → Redis — общий код с `EventPublisher` (вынести в
-  `signals/publisher.py` `OutboxPublisher` для двух репозиториев).
+  (`preliminary`) и раз в 30 с (`final`); `signals.events.bar_event` —
+  конверт.
+- `signals.publisher.OutboxPublisher` — outbox → Redis для `EventPublisher`
+  и `BarStream`; `database.OutboxMixin` — общие таблицы `outbox`/`meta`,
+  `BarsRepository` — `_bars.sqlite3`.
+- `MarketDataRepository.save_uid` / `uids`, `main.save_uids`,
+  `main.save_contract_uids`; `FuturesMeta.uid`.
 
 ## Наблюдаемость
 
-- `BARS_LATE X tf open_time: опубликован через N с` (WARNING) — G-6.
-- `BARS_BUILD_FAILED X tf: ошибка` (ERROR, с трассировкой) — G-7.
+- `BARS_LATE X: N баров позже 15 с, максимум M с (tf, закрытие …)` (WARNING,
+  одна строка на инструмент за проход) — G-6.
+- `BARS_BUILD_FAILED X prelim|final: ошибка` (ERROR, с трассировкой, не чаще
+  раза в минуту на инструмент) — G-7.
 - `BARS_STREAM_FAILED: цикл упал, перезапуск` (ERROR) — G-7.
 - `BARS_PUBLISH_FAILED: …; в outbox N записей` (WARNING, не чаще раза в минуту).
-- `BARS_NO_SECID X day` (WARNING) — G-2.
+- `BARS_NO_SECID X закрытие: нет решения ролла на день бара` (WARNING, не
+  чаще раза в минуту на инструмент) — G-2.
 - `BARS_FINAL_EXPIRED X tf: N баров без final за D дн.` (WARNING) — G-3.
 - `UID_CHANGED secid: старый → новый` (WARNING) — G-8.
 - `BARS_STATS` (INFO, раз в сутки за прошлый UTC-день): записей
@@ -289,14 +304,14 @@ bars:
 
 | № | Критерий | Тест |
 |---|----------|------|
-| A-1 | Запись соответствует AsyncAPI; `bar` совпадает с элементом `/bars` того же окна; плоские поля = поля `bar` (G-1) | `test_bar_event_matches_asyncapi`, `test_stream_bar_equals_api_bar` |
+| A-1 | Запись соответствует AsyncAPI; `bar` совпадает с элементом `/bars` того же окна; плоские поля = поля `bar` (G-1) | `test_bar_event_matches_asyncapi`, `test_api.py::test_stream_bar_equals_api_bar` |
 | A-2 | Каждый закрытый бар каждого `tf`, включая `NONE` и `degraded`; бар без сделок — без записи; без `secid` — `BARS_NO_SECID` (G-2) | `test_every_closed_bar_published` |
-| A-3 | `preliminary` после готовности, `final` после `verified_until` и по дню `FINAL`; не больше одной записи каждой ревизии; догон — только `final` (G-3) | `test_revisions`, `test_catch_up_final_only` |
+| A-3 | `preliminary` после готовности, `final` после `verified_until` и по дню `FINAL`; не больше одной записи каждой ревизии; догон — только `final`; горизонт `final` — `BARS_FINAL_EXPIRED` (G-3) | `test_revisions`, `test_catch_up_final_only`, `test_final_horizon_expires` |
 | A-4 | Повтор — тот же `event_id`; другая `classifier_version` — другой (G-4) | `test_bar_event_id_deterministic` |
 | A-5 | Redis недоступен — записи ждут в outbox и уходят по порядку; `XTRIM MINID` по `retention_days` (G-5) | `test_bars_outbox_survives_redis_outage`, `test_bars_trim` |
 | A-6 | Бар не публикуется до водяного знака; водяной знак не двигается при непустой очереди (G-6) | `test_not_before_watermark`, `test_collector.py::test_flushed_through` |
 | A-7 | Ошибка сборки одного инструмента — ERROR, курсор стоит, другие публикуются; упавший цикл перезапускается (G-7) | `test_build_error_isolated`, `test_stream_loop_restarts` |
-| A-8 | `uid` из сохранённого соответствия, `null` без него, в `/bars` и в потоке; схема `/bars` с `uid` (G-8) | `test_bar_uid`, `test_api.py::test_api_bars` |
+| A-8 | `uid` из сохранённого соответствия, `null` без него, в `/bars` и в потоке; `UID_CHANGED`; `uid` контрактов из справочника; схема `/bars` с `uid` (G-8) | `test_bar_uid`, `test_api.py::test_api_bars`, `test_api.py::test_stream_bar_equals_api_bar` |
 | A-9 | Задержка: 56 инструментов × 3 `tf` на часовой границе собираются за ≤ 3 с на синтетических данных; `BARS_LATE` при > 15 с (G-6) | `test_hour_boundary_build_time`, `test_bars_late_logged` |
 | A-10 | Выключено — нет задачи, базы `_bars.sqlite3` и клиента Redis; секция `bars.stream` с умолчаниями и ошибками (G-9) | `test_stream_disabled`, `test_config.py::test_bars_stream_config` |
 
@@ -313,21 +328,49 @@ bars:
 
 ## Открытые вопросы
 
-- [ ] **1. Изменения после `final`.** Ночью день может быть перекачан и
+Закрыты при согласовании 2026-12-10 вариантами по умолчанию (журнал решений).
+
+- [x] **1. Изменения после `final`.** Ночью день может быть перекачан и
   получить `FINAL`; бар у API станет другим (например, `degraded` → `ok` с
   меткой), а в потоке останется прежний `final`. По умолчанию — не
   переотправлять: робот принимает решения на живых данных, история идёт
   через API. Альтернатива — третья ревизия `corrected` с новым `event_id`.
-- [ ] **2. Срок хранения** `cluster.bars` — 7 суток (≈ 0,3 ГБ памяти Redis).
+- [x] **2. Срок хранения** `cluster.bars` — 7 суток (≈ 0,3 ГБ памяти Redis).
   Хватит ли роботу на случай простоя ядра?
-- [ ] **3. Цель задержки** — p95 ≤ 10 с, максимум 15 с при ожидании робота
+- [x] **3. Цель задержки** — p95 ≤ 10 с, максимум 15 с при ожидании робота
   20 с. Если нужно быстрее, следующий шаг — внеочередная запись пакета
   коллектором на закрытии бара (≈ 3 с), но это правка коллектора.
-- [ ] **4. Конверт.** Бар во вложенном JSON `bar` + дубли ключа плоскими
+- [x] **4. Конверт.** Бар во вложенном JSON `bar` + дубли ключа плоскими
   полями (выбрано: одна схема `ClusterBar` без перевода `null` в строки
   Redis), а не все поля бара плоско, как у `cluster.events`.
 
 ## Журнал решений
+
+- **2026-12-10** — Реализовано: `bars_stream.BarStream`, `BarsRepository`
+  (`_bars.sqlite3`), `OutboxPublisher`, водяной знак `flushed_through`,
+  `instrument_uids` и `uid` в `/bars` и потоке, секция `bars.stream`; 18
+  тестов приёмки (`test_bars_stream.py`, `test_api.py`, `test_collector.py`,
+  `test_config.py`). По ходу: (1) курсор `final` не режется окном догона —
+  иначе бары старше 24 ч пропускались бы молча; (2) записи и курсоры всех
+  инструментов прохода — одна транзакция outbox (было 56 `fsync` на
+  проход); (3) `build_footprints` (SPEC-0017) переписан на `numpy.reduceat`:
+  на синтетике 56 × 3 tf сборка 4,6 → 2,2 с, результат совпал со старой
+  реализацией на 40 случайных наборах × 4 tf × 2 шага уровней.
+  Замер на реальных сделках (только чтение рабочих баз, копия часа
+  2026-12-10 04:00 UTC — самый загруженный час дня к моменту замера,
+  36 тыс. сделок по 56 инструментам): все бары 5m/15m/1h часовой границы
+  собраны за 1,27 с. С записью пакета коллектора (до 5 с) и запасом 2 с
+  `preliminary` уходит через ~3–9 с после закрытия бара — в цели G-6.
+  В живом Redis не проверено: поток выключен по умолчанию, включение —
+  решение владелицы. «Готово» — после включения и первого дня `BARS_STATS`.
+
+- **2026-12-10** — Согласовано владелицей без правок; открытые вопросы
+  закрыты вариантами по умолчанию: (1) бар, изменённый после `final`, не
+  переотправляется; (2) хранение `cluster.bars` — 7 суток; (3) цель
+  задержки — p95 ≤ 10 с, максимум 15 с, внеочередная запись пакета не
+  делается; (4) бар — вложенным JSON `bar` с дублями ключа плоскими полями.
+  `uid` — по предложению: `instrument_uids` + необязательное поле в
+  `ClusterBar` (OpenAPI 1.1.0).
 
 - **2026-12-10** — Черновик. Бар строится из SQLite тем же
   `get_cluster_bars`, что и API, а не из разветвления тиков в памяти, как

@@ -140,7 +140,8 @@ classDiagram
 │   ├── SBER.sqlite3                     # горячее хранилище (+ -wal, -shm)
 │   ├── Si_CONTINUOUS.sqlite3
 │   ├── _iss.sqlite3                     # лента Мосбиржи текущего дня (SPEC-0003)
-│   └── _signals.sqlite3                 # сигналы и outbox событий для робота (SPEC-0008)
+│   ├── _signals.sqlite3                 # сигналы и outbox событий для робота (SPEC-0008)
+│   └── _bars.sqlite3                    # outbox потока cluster.bars (SPEC-0018)
 ├── _iss/
 │   ├── shares/2026-10-12.parquet        # лента рынка акций, 1 файл = 1 лента ISS (feed_date, МСК)
 │   └── forts/2026-10-12.parquet         # лента FORTS
@@ -432,6 +433,33 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- quality_rowid
 События качества переносятся в `outbox` из `quality_events` инструментов по
 курсору `meta['quality_rowid:{ticker}']`. Хранение — `signals.redis.retention_days`
 (90 суток): удаляются сигналы с итогом и доставленные события.
+
+## 3.8.1. Поток кластерных баров (SPEC-0018)
+
+`_sqlite/_bars.sqlite3`, доступ — `BarsRepository` (`synchronous=FULL`),
+создаётся только при `bars.stream.enabled`. Таблицы `outbox` и `meta` — той
+же схемы, что в 3.8 (`OutboxMixin`). Курсоры `meta`:
+`prelim:{ticker}:{tf}` — до какого `open_time` бары собраны для ревизии
+`preliminary`; `final:{ticker}:{tf}` — до какого опубликован `final`. Записи
+и курсоры всех инструментов прохода пишутся одной транзакцией. Хранение —
+`bars.stream.retention_days` (7 суток).
+
+`instrument_uids` в базе инструмента — соответствие тикера биржи и
+T-Invest `instrument_uid` для поля `uid` бара (SPEC-0018 G-8):
+
+```sql
+CREATE TABLE instrument_uids (
+    secid       TEXT PRIMARY KEY,  -- тикер биржи (у непрерывного — каждый контракт)
+    uid         TEXT NOT NULL,     -- instrument_uid
+    figi        TEXT,
+    updated_at  TEXT NOT NULL
+);
+```
+
+Пишут: разрешение FIGI стрима (текущий `secid` инструмента) и справочник
+фьючерсов при старте и в ночном обслуживании (все контракты непрерывных,
+включая истёкшие). Другой `uid` у того же `secid` — перезапись и
+`UID_CHANGED`.
 
 ## 3.9. Календарь торговых дней (SPEC-0012)
 

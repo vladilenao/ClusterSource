@@ -152,7 +152,21 @@
         "level_step_ticks_by_instrument": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 1}, "default": {}, "description": "Шаг уровней по id из tickers."},
         "min_body_levels": {"type": "integer", "minimum": 1, "default": 1, "description": "Тело меньше — доджи, метка NONE."},
         "super_min_gap_levels": {"type": "integer", "minimum": 0, "default": 1, "description": "Минимальная дырка супер-бара."},
-        "poc_tie": {"type": "string", "enum": ["nearest_to_body"], "default": "nearest_to_body", "description": "Правило ничьей POC."}
+        "poc_tie": {"type": "string", "enum": ["nearest_to_body"], "default": "nearest_to_body", "description": "Правило ничьей POC."},
+        "stream": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Поток cluster.bars в Redis, SPEC-0018. Соединение — signals.redis; пароль — CLUSTER_SOURCE_REDIS_PASSWORD.",
+          "properties": {
+            "enabled": {"type": "boolean", "default": false, "description": "Публиковать бары в Redis Stream."},
+            "stream": {"type": "string", "minLength": 1, "default": "cluster.bars", "description": "Имя Redis Stream."},
+            "retention_days": {"type": "integer", "minimum": 1, "default": 7, "description": "XTRIM MINID и чистка outbox."},
+            "instruments": {"type": "array", "items": {"type": "string"}, "default": [], "description": "id из tickers; пусто — все."},
+            "settle_sec": {"type": "number", "minimum": 0, "default": 2, "description": "Запас на доставку последних сделок бара (SPEC-0018 G-6)."},
+            "catch_up_hours": {"type": "number", "minimum": 0, "default": 24, "description": "Догон баров после простоя."},
+            "final_horizon_days": {"type": "number", "minimum": 0, "default": 3, "description": "Дольше бар не ждёт ревизию final."}
+          }
+        }
       }
     },
     "keep_awake": {

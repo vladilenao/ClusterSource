@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
@@ -662,38 +663,81 @@ def get_cluster_bars(
     end_time: datetime,
     timeframe: str,
     now: datetime,
+    *,
+    closed_by: datetime | None = None,
 ) -> list[dict[str, object]]:
     """Закрытые кластерные бары с ``open_time`` в ``[start_time, end_time)`` (SPEC-0017).
 
     Тики — :func:`load_ticks` (как у :func:`get_candles`, G-5); классификация —
-    :func:`cluster_bars.classify` (G-1); бар закрыт, когда ``open_time + tf +
-    batch.flush_interval_sec ≤ now`` (G-4). Записи — поля контракта бара
-    (``ClusterBar`` без ``_links``), ``open_time`` — aware UTC, по возрастанию.
+    :func:`cluster_bars.classify` (G-1); бар закрыт, когда ``open_time + tf ≤
+    closed_by``, по умолчанию ``closed_by = now − batch.flush_interval_sec`` (G-4;
+    поток SPEC-0018 передаёт водяной знак записи коллектора). Записи — поля
+    контракта бара (``ClusterBar`` без ``_links``), ``open_time`` — aware UTC, по
+    возрастанию.
     """
+    return get_cluster_bars_multi(
+        config, repo, ticker, {timeframe: (start_time, end_time)}, now, closed_by=closed_by
+    )[timeframe]
+
+
+def get_cluster_bars_multi(
+    config: AppConfig,
+    repo: MarketDataRepository,
+    ticker: str,
+    windows: Mapping[str, tuple[datetime, datetime]],
+    now: datetime,
+    *,
+    closed_by: datetime | None = None,
+) -> dict[str, list[dict[str, object]]]:
+    """Бары нескольких таймфреймов ``{tf: [start, end)}`` из одного чтения тиков.
+
+    Тот же результат, что :func:`get_cluster_bars` по каждому таймфрейму
+    (SPEC-0017 G-1); поток SPEC-0018 строит так все таймфреймы, закрывшиеся на
+    одной границе, за одно чтение хранилища.
+    """
+    out: dict[str, list[dict[str, object]]] = {tf: [] for tf in windows}
+    if not windows:
+        return out
     instrument = _instrument_of(config, repo, ticker)
     tick_size = float(instrument.tick_size)
     bars_cfg = config.bars
     step = bars_cfg.step_for(instrument.id)
     params = bars_cfg.params
-    start = parse_utc(start_time.isoformat())
-    end = parse_utc(end_time.isoformat())
-    span = timedelta(minutes=cb.TF_MINUTES[timeframe])
     epoch = datetime(1970, 1, 1, tzinfo=UTC)
-    read_from = epoch + ((start - epoch) // span) * span
-    read_to = epoch + -((epoch - end) // span) * span  # вверх до сетки
     # SPEC-0017 G-4: только закрытые бары; последние сделки коллектор пишет пакетом.
-    closed_by = now - timedelta(seconds=config.batch.flush_interval_sec)
-    raw = [
-        bar
-        for bar in cb.build_footprints(
-            load_ticks(repo, read_from, read_to, ticker), timeframe, tick_size, step
-        )
-        if start <= bar.open_time < end and bar.open_time + span <= closed_by
-    ]
-    if not raw:
-        return []
+    limit = (
+        now - timedelta(seconds=config.batch.flush_interval_sec)
+        if closed_by is None
+        else parse_utc(closed_by.isoformat())
+    )
+    bounds: dict[str, tuple[datetime, datetime, timedelta]] = {}
+    for tf, (start_time, end_time) in windows.items():
+        start = parse_utc(start_time.isoformat())
+        end = parse_utc(end_time.isoformat())
+        span = timedelta(minutes=cb.TF_MINUTES[tf])
+        if start < end:
+            bounds[tf] = (start, end, span)
+    if not bounds:
+        return out
+    read_from = min(epoch + ((s - epoch) // span) * span for s, _e, span in bounds.values())
+    read_to = max(epoch + -((epoch - e) // span) * span for _s, e, span in bounds.values())
+    ticks = load_ticks(repo, read_from, read_to, ticker)
+    if not ticks.empty:  # время разбирается один раз на все таймфреймы
+        ticks = ticks.assign(timestamp=pd.to_datetime(ticks["timestamp"], utc=True))
 
-    first, last = raw[0].open_time, raw[-1].open_time + span
+    raw: dict[str, list[cb.RawBar]] = {}
+    for tf, (start, end, span) in bounds.items():
+        raw[tf] = [
+            bar
+            for bar in cb.build_footprints(ticks, tf, tick_size, step)
+            if start <= bar.open_time < end and bar.open_time + span <= limit
+        ]
+    built = [(tf, bar) for tf, bars in raw.items() for bar in bars]
+    if not built:
+        return out
+
+    first = min(bar.open_time for _tf, bar in built)
+    last = max(bar.open_time + bounds[tf][2] for tf, bar in built)
     marks: dict[datetime, list[str]] = {}
     degraded = get_degraded_minutes(repo, first, last)
     for minute, reasons in zip(degraded["minute"], degraded["reasons"], strict=True):
@@ -711,44 +755,47 @@ def get_cluster_bars(
     # SPEC-0017 G-6: версия правил и шаг уровней — в каждом баре.
     level_step = round(step * tick_size, 10)
     secids: dict[str, str | None] = {}
+    uids = repo.uids()  # SPEC-0018 G-8: только сохранённое соответствие, без сети
 
-    out: list[dict[str, object]] = []
-    for bar in raw:
-        day = bar.open_time.strftime("%Y-%m-%d")
-        if day not in secids:
-            secids[day] = secid_of(instrument, repo, day)
-        q = cb.bar_quality(bar.open_time, timeframe, marks, gaps, final_days, verified)
-        # SPEC-0017 G-1, G-3: одна функция классификации; неполные минуты — NONE.
-        c = cb.classify(bar.footprint, params, quality_ok=q.quality == cb.QUALITY_OK)
-        out.append(
-            {
-                "instrument": ticker,
-                "secid": secids[day],
-                "timeframe": timeframe,
-                "open_time": bar.open_time,
-                "revision": q.revision,
-                "quality": q.quality,
-                "quality_reasons": q.reasons,
-                "classifier_version": bars_cfg.classifier_version,
-                "open": bar.open,
-                "high": bar.high,
-                "low": bar.low,
-                "close": bar.close,
-                "volume": bar.volume,
-                "delta": bar.delta,
-                "level_step": level_step,
-                "poc_price": None if c.poc_k is None else round(c.poc_k * level_step, 10),
-                "poc_body_pos": c.poc_body_pos,
-                "poc_bar_pos": c.poc_bar_pos,
-                "label": c.label,
-                "kind": c.kind,
-                "direction": c.direction,
-                "grade": c.grade,
-                "none_reason": c.none_reason,
-                "gap_levels": c.gap_levels,
-                "super": c.super,
-                "delta_effect": c.delta_effect,
-                "delta_peak_pos": c.delta_peak_pos,
-            }
-        )
+    for tf, bars in raw.items():
+        for bar in bars:
+            day = bar.open_time.strftime("%Y-%m-%d")
+            if day not in secids:
+                secids[day] = secid_of(instrument, repo, day)
+            secid = secids[day]
+            q = cb.bar_quality(bar.open_time, tf, marks, gaps, final_days, verified)
+            # SPEC-0017 G-1, G-3: одна функция классификации; неполные минуты — NONE.
+            c = cb.classify(bar.footprint, params, quality_ok=q.quality == cb.QUALITY_OK)
+            out[tf].append(
+                {
+                    "instrument": ticker,
+                    "secid": secid,
+                    "uid": None if secid is None else uids.get(secid),
+                    "timeframe": tf,
+                    "open_time": bar.open_time,
+                    "revision": q.revision,
+                    "quality": q.quality,
+                    "quality_reasons": q.reasons,
+                    "classifier_version": bars_cfg.classifier_version,
+                    "open": bar.open,
+                    "high": bar.high,
+                    "low": bar.low,
+                    "close": bar.close,
+                    "volume": bar.volume,
+                    "delta": bar.delta,
+                    "level_step": level_step,
+                    "poc_price": None if c.poc_k is None else round(c.poc_k * level_step, 10),
+                    "poc_body_pos": c.poc_body_pos,
+                    "poc_bar_pos": c.poc_bar_pos,
+                    "label": c.label,
+                    "kind": c.kind,
+                    "direction": c.direction,
+                    "grade": c.grade,
+                    "none_reason": c.none_reason,
+                    "gap_levels": c.gap_levels,
+                    "super": c.super,
+                    "delta_effect": c.delta_effect,
+                    "delta_peak_pos": c.delta_peak_pos,
+                }
+            )
     return out
