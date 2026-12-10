@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: ClusterSource — REST API только для чтения
-  version: "1.0.0"
+  version: "1.1.0"
   description: |
     Локальный API для раздела «Кластеры» UI (SPEC-0016). Только `GET`/`HEAD`,
     только `127.0.0.1`, ключ — `Authorization: Bearer` (переменная окружения
@@ -641,9 +641,11 @@ components:
       type: object
       additionalProperties: false
       description: >-
-        Один закрытый бар (SPEC-0017). Те же поля несёт запись потока `cluster.bars`
-        (SPEC-0018). Ключ бара — `instrument` + `timeframe` + `open_time`; робот
-        сопоставляет инструмент по `secid`, как `cluster.events`.
+        Один закрытый бар (SPEC-0017). Тот же объект — поле `bar` записи потока
+        `cluster.bars` (SPEC-0018 G-1). Ключ бара — `instrument` + `timeframe` +
+        `open_time`; робот сопоставляет инструмент по `uid`, если он есть, иначе по
+        `secid`. `uid` добавлен в 1.1.0 и не входит в required: старые ответы без него
+        остаются валидными; ClusterSource с 1.1.0 отдаёт его всегда (иногда null).
       required: [instrument, secid, timeframe, open_time, revision, quality, quality_reasons,
                  classifier_version, open, high, low, close, volume, delta, level_step,
                  poc_price, poc_body_pos, poc_bar_pos, label, kind, direction, grade,
@@ -653,6 +655,11 @@ components:
         secid:
           type: [string, "null"]
           description: Тикер биржи дня бара; у непрерывного фьючерса — решение ролла (SPEC-0014).
+        uid:
+          type: [string, "null"]
+          description: >-
+            T-Invest instrument_uid инструмента `secid` (SPEC-0018 G-8); null, если
+            соответствие secid → uid не сохранено.
         timeframe: {type: string, enum: ["1m", "5m", "15m", "1h"]}
         open_time:
           $ref: "#/components/schemas/Time"

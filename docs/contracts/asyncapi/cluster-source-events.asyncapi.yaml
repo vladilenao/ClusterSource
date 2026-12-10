@@ -1,7 +1,7 @@
 asyncapi: 3.0.0
 info:
-  title: ClusterSource events (Redis Stream cluster.events)
-  version: "1.0.0"
+  title: ClusterSource events (Redis Streams cluster.events, cluster.bars)
+  version: "1.1.0"
   description: |
     События ClusterSource для торгового робота (SPEC-0008, контракт сигнала —
     SPEC-0001): сигналы по объёмам, итоги их проверки и смена качества данных
@@ -30,11 +30,17 @@ info:
     сигнал получает ровно один итог не позднее `verify_deadline`
     (конец окна + 20 минут). `signal_revoked` значит «причина входа не
     доказана», а не «сделка будет убыточной».
+
+    1.1.0 (SPEC-0018): второй поток `cluster.bars` — запись на каждый закрытый
+    кластерный бар (SPEC-0017) в том же конверте и с той же механикой доставки;
+    хранение — `bars.stream.retention_days` (7 суток), а не 90.
 servers:
   redis:
     host: "{redis_host}"
     protocol: redis
-    description: Redis Streams с AOF `appendfsync always`; хранение 90 суток.
+    description: >-
+      Redis Streams с AOF `appendfsync always`; хранение `cluster.events` — 90 суток,
+      `cluster.bars` — 7 суток (bars.stream.retention_days).
     variables:
       redis_host:
         default: 127.0.0.1:6379
@@ -56,6 +62,20 @@ channels:
         $ref: "#/components/messages/DataDegraded"
       dataRestored:
         $ref: "#/components/messages/DataRestored"
+  clusterBars:
+    address: cluster.bars
+    description: >-
+      Кластерные бары (SPEC-0018): запись на каждый закрытый бар каждого таймфрейма
+      bars.timeframes, ревизии preliminary и final. Потребитель — своя Consumer Group
+      (XGROUP CREATE cluster.bars robot-v1 0-0 MKSTREAM), XACK после идемпотентной
+      записи по event_id; ключ бара — (uid, иначе secid) + timeframe + open_time +
+      classifier_version; final заменяет preliminary, preliminary после final того же
+      ключа игнорируется.
+    servers:
+      - $ref: "#/servers/redis"
+    messages:
+      clusterBar:
+        $ref: "#/components/messages/ClusterBar"
 
 operations:
   publishEvents:
@@ -69,6 +89,20 @@ operations:
       - $ref: "#/channels/clusterEvents/messages/signalRevoked"
       - $ref: "#/channels/clusterEvents/messages/dataDegraded"
       - $ref: "#/channels/clusterEvents/messages/dataRestored"
+  publishBars:
+    action: send
+    summary: ClusterSource публикует кластерные бары (outbox _bars.sqlite3 → XADD).
+    channel:
+      $ref: "#/channels/clusterBars"
+    messages:
+      - $ref: "#/channels/clusterBars/messages/clusterBar"
+  consumeBars:
+    action: receive
+    summary: Ядро робота читает бары своей Consumer Group (например, robot-v1).
+    channel:
+      $ref: "#/channels/clusterBars"
+    messages:
+      - $ref: "#/channels/clusterBars/messages/clusterBar"
   consumeEvents:
     action: receive
     summary: Робот читает события своей Consumer Group (например, robot-v1).
@@ -116,6 +150,15 @@ components:
       contentType: application/json
       payload:
         $ref: "#/components/schemas/DataRestoredEvent"
+    ClusterBar:
+      name: ClusterBar
+      title: Закрытый кластерный бар (SPEC-0018)
+      summary: >-
+        preliminary — вскоре после закрытия бара (цель ≤ 10 с, не позже 15 с); final —
+        после сверки минут с лентой Мосбиржи или вердикта дня FINAL (SPEC-0017).
+      contentType: application/json
+      payload:
+        $ref: "#/components/schemas/ClusterBarEvent"
 
   schemas:
     # ------------------------------------------------------------------ #
@@ -133,14 +176,15 @@ components:
           pattern: "^[0-9a-f]{64}$"
           description: >-
             sha256 от cluster_source/1/{category}/{event_type}/{ticker}/{ключ}: ключ — окно и
-            направление сигнала, signal_id итога, время и причины события качества. Ключ
+            направление сигнала, signal_id итога, время и причины события качества;
+            у бара — {timeframe}/{open_time}/{revision}/{classifier_version}. Ключ
             дедупликации у потребителя.
         source:
           type: string
           const: cluster_source
         category:
           type: string
-          enum: [signal, signal_result, data_quality]
+          enum: [signal, signal_result, data_quality, cluster_bar]
         event_type:
           type: string
         ticker:
@@ -158,7 +202,8 @@ components:
           format: date-time
           description: >-
             Время рынка, UTC ISO 8601: момент события сигнала (время заявки large_aggressor,
-            конец закрытой минуты volume_spike); момент вердикта итога; момент смены качества.
+            конец закрытой минуты volume_spike); момент вердикта итога; момент смены качества;
+            закрытие бара (open_time + timeframe).
         published_at:
           type: string
           format: date-time
@@ -239,6 +284,44 @@ components:
             event_type: {const: absorption}
             class: {const: level}
             payload: {$ref: "#/components/schemas/AbsorptionPayload"}
+
+    # ------------------------------------------------------------------ #
+    # Кластерный бар (SPEC-0018)
+    # ------------------------------------------------------------------ #
+    ClusterBarEvent:
+      allOf:
+        - $ref: "#/components/schemas/Envelope"
+        - type: object
+          required: [timeframe, open_time, revision, classifier_version, bar]
+          properties:
+            category: {const: cluster_bar}
+            event_type: {const: cluster_bar}
+            uid:
+              type: string
+              minLength: 1
+              description: >-
+                T-Invest instrument_uid инструмента биржи дня бара (= bar.uid); поля нет,
+                если uid неизвестен (bar.uid = null).
+            timeframe:
+              type: string
+              enum: ["1m", "5m", "15m", "1h"]
+              description: = bar.timeframe.
+            open_time:
+              type: string
+              format: date-time
+              description: = bar.open_time; начало бара, UTC, сетка от эпохи.
+            revision:
+              type: string
+              enum: [preliminary, final]
+              description: = bar.revision.
+            classifier_version:
+              type: string
+              description: = bar.classifier_version, например bars-v1.
+            bar:
+              $ref: "../openapi/cluster-source-read.openapi.yaml#/components/schemas/ClusterBar"
+              description: >-
+                Тот же объект, что элемент `bars` ответа GET /api/v1/bars (SPEC-0018 G-1),
+                включая _links. Плоские поля конверта дублируют его ключ и обязаны совпадать.
 
     Regime:
       type: string
